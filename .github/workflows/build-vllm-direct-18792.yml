@@ -30,6 +30,10 @@ env:
   DYNAMO_BASE_REVISION: b5e3bc6882492f0c6fd18e66d19060b6d6f369b4
   DYNAMO_BASE_IMAGE: nvcr.io/nvidia/ai-dynamo/vllm-runtime-nightly@sha256:62a378b624f704b3dc97c927644eb9e5148312261387710c82687eaadb59808e
   IMAGE_NAME: ghcr.io/${{ github.repository_owner }}/dynamo-vllm-direct-18792
+  # Immutable outputs from run 47408828128. Clear either value only when its
+  # corresponding source revision changes and that checkpoint must be rebuilt.
+  VLLM_CHECKPOINT_DIGEST: sha256:ddd2f4445551ef51a334eee2c3a407538f6ba43b5a777995083b5de2fb07e79e
+  DYNAMO_WHEEL_CHECKPOINT_DIGEST: sha256:de04e9f297538f93dc716fac81631e66ec1f468c72a24f177db7c54cffd158b4
 
 jobs:
   build:
@@ -97,10 +101,22 @@ jobs:
           echo "vllm_archive_sha256=$vllm_archive_sha256" >> "$GITHUB_OUTPUT"
           echo "vllm_parent_wheel_metadata_sha256=$wheel_metadata_sha256" >> "$GITHUB_OUTPUT"
 
+      - name: Verify persisted recovery checkpoints
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "$VLLM_CHECKPOINT_DIGEST" ]]; then
+            docker buildx imagetools inspect "${IMAGE_NAME}@${VLLM_CHECKPOINT_DIGEST}" >/dev/null
+          fi
+          if [[ -n "$DYNAMO_WHEEL_CHECKPOINT_DIGEST" ]]; then
+            docker buildx imagetools inspect "${IMAGE_NAME}@${DYNAMO_WHEEL_CHECKPOINT_DIGEST}" >/dev/null
+          fi
+
       # Recovery checkpoint 1: exact vLLM candidate on the published Dynamo
       # runtime. A later failure never requires rebuilding this stage.
       - name: Build and persist exact vLLM overlay
         id: vllm
+        if: ${{ env.VLLM_CHECKPOINT_DIGEST == '' }}
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8  # v6.19.2
         with:
           context: vllm-source
@@ -145,6 +161,7 @@ jobs:
       # standalone immutable image. Final assembly is then only a wheel install.
       - name: Build and persist exact Dynamo runtime wheel
         id: dynamo-wheel
+        if: ${{ env.DYNAMO_WHEEL_CHECKPOINT_DIGEST == '' }}
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8  # v6.19.2
         with:
           context: dynamo-source
@@ -158,7 +175,7 @@ jobs:
           cache-from: type=registry,ref=${{ env.IMAGE_NAME }}:dynamo-wheel-build-cache
           cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:dynamo-wheel-build-cache,mode=max
           build-args: |
-            VLLM_OVERLAY_IMAGE=${{ env.IMAGE_NAME }}@${{ steps.vllm.outputs.digest }}
+            VLLM_OVERLAY_IMAGE=${{ env.IMAGE_NAME }}@${{ env.VLLM_CHECKPOINT_DIGEST || steps.vllm.outputs.digest }}
             DYNAMO_REVISION=${{ env.DYNAMO_REVISION }}
             VLLM_REVISION=${{ env.VLLM_REVISION }}
 
@@ -179,16 +196,16 @@ jobs:
           cache-from: type=registry,ref=${{ env.IMAGE_NAME }}:appliance-build-cache
           cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:appliance-build-cache,mode=max
           build-args: |
-            VLLM_OVERLAY_IMAGE=${{ env.IMAGE_NAME }}@${{ steps.vllm.outputs.digest }}
-            DYNAMO_WHEEL_IMAGE=${{ env.IMAGE_NAME }}@${{ steps.dynamo-wheel.outputs.digest }}
+            VLLM_OVERLAY_IMAGE=${{ env.IMAGE_NAME }}@${{ env.VLLM_CHECKPOINT_DIGEST || steps.vllm.outputs.digest }}
+            DYNAMO_WHEEL_IMAGE=${{ env.IMAGE_NAME }}@${{ env.DYNAMO_WHEEL_CHECKPOINT_DIGEST || steps.dynamo-wheel.outputs.digest }}
             DYNAMO_REVISION=${{ env.DYNAMO_REVISION }}
             DYNAMO_PARENT_REVISION=${{ env.DYNAMO_PARENT_REVISION }}
             DYNAMO_SOURCE_ARCHIVE_SHA256=${{ steps.inputs.outputs.dynamo_archive_sha256 }}
             DYNAMO_BASE_IMAGE=${{ env.DYNAMO_BASE_IMAGE }}
             DYNAMO_BASE_REVISION=${{ env.DYNAMO_BASE_REVISION }}
             VLLM_REVISION=${{ env.VLLM_REVISION }}
-            VLLM_OVERLAY_DIGEST=${{ steps.vllm.outputs.digest }}
-            DYNAMO_WHEEL_DIGEST=${{ steps.dynamo-wheel.outputs.digest }}
+            VLLM_OVERLAY_DIGEST=${{ env.VLLM_CHECKPOINT_DIGEST || steps.vllm.outputs.digest }}
+            DYNAMO_WHEEL_DIGEST=${{ env.DYNAMO_WHEEL_CHECKPOINT_DIGEST || steps.dynamo-wheel.outputs.digest }}
 
       - name: Resolve runnable AMD64 digest and reviewer command
         id: digest
@@ -216,8 +233,8 @@ jobs:
             --arg source_sha "$GITHUB_SHA" \
             --arg image "${IMAGE_NAME}@${amd64_digest}" \
             --arg image_index_digest "$INDEX_DIGEST" \
-            --arg vllm_overlay_digest "${{ steps.vllm.outputs.digest }}" \
-            --arg dynamo_wheel_digest "${{ steps.dynamo-wheel.outputs.digest }}" \
+            --arg vllm_overlay_digest "${{ env.VLLM_CHECKPOINT_DIGEST || steps.vllm.outputs.digest }}" \
+            --arg dynamo_wheel_digest "${{ env.DYNAMO_WHEEL_CHECKPOINT_DIGEST || steps.dynamo-wheel.outputs.digest }}" \
             --arg dynamo_revision "$DYNAMO_REVISION" \
             --arg vllm_revision "$VLLM_REVISION" \
             --arg base_image "$DYNAMO_BASE_IMAGE" \
@@ -244,8 +261,8 @@ jobs:
             echo
             echo "Final index digest: \`${INDEX_DIGEST}\`"
             echo "Runnable Linux AMD64 digest: \`${amd64_digest}\`"
-            echo "vLLM recovery checkpoint: \`${{ steps.vllm.outputs.digest }}\`"
-            echo "Dynamo wheel recovery checkpoint: \`${{ steps.dynamo-wheel.outputs.digest }}\`"
+            echo "vLLM recovery checkpoint: \`${{ env.VLLM_CHECKPOINT_DIGEST || steps.vllm.outputs.digest }}\`"
+            echo "Dynamo wheel recovery checkpoint: \`${{ env.DYNAMO_WHEEL_CHECKPOINT_DIGEST || steps.dynamo-wheel.outputs.digest }}\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload immutable provenance
