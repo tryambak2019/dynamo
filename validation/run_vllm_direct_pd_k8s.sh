@@ -8,7 +8,7 @@
 
 set -Eeuo pipefail
 
-readonly SCRIPT_VERSION="1"
+readonly SCRIPT_VERSION="2"
 readonly DEFAULT_DYNAMO_SHA="1a3d7eccb7ac71131dae746d12fd88ba59db1ad3"
 readonly DEFAULT_VLLM_SHA="38f5888f8ad77616cd3f56bec050c28324346864"
 
@@ -27,6 +27,14 @@ RDMA_RESOURCE_COUNT="${RDMA_RESOURCE_COUNT:-1}"
 NIXL_BACKENDS_JSON="${NIXL_BACKENDS_JSON:-[\"UCX\"]}"
 UCX_TLS="${UCX_TLS:-cuda_copy,cuda_ipc,sm,self}"
 UCX_NET_DEVICES="${UCX_NET_DEVICES:-all}"
+UCX_PROTO_INFO="${UCX_PROTO_INFO:-y}"
+PREFILL_NIXL_SIDE_CHANNEL_PORT="${PREFILL_NIXL_SIDE_CHANNEL_PORT:-5600}"
+DECODE_NIXL_SIDE_CHANNEL_PORT="${DECODE_NIXL_SIDE_CHANNEL_PORT:-5601}"
+EXPECTED_GPU_NAME_SUBSTRING="${EXPECTED_GPU_NAME_SUBSTRING:-L40S}"
+EXPECTED_COMPUTE_CAPABILITY="${EXPECTED_COMPUTE_CAPABILITY:-8.9}"
+MIN_DRIVER_MAJOR="${MIN_DRIVER_MAJOR:-580}"
+REQUIRE_CUDA_P2P="${REQUIRE_CUDA_P2P:-1}"
+REQUIRE_CUDA_IPC="${REQUIRE_CUDA_IPC:-1}"
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-1024}"
 GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.75}"
 STARTUP_TIMEOUT_SECONDS="${STARTUP_TIMEOUT_SECONDS:-1200}"
@@ -50,6 +58,13 @@ done
 [[ "$EXPECTED_DYNAMO_SHA" =~ ^[0-9a-f]{40}$ ]] || die "EXPECTED_DYNAMO_SHA must be a full commit"
 [[ "$EXPECTED_VLLM_SHA" =~ ^[0-9a-f]{40}$ ]] || die "EXPECTED_VLLM_SHA must be a full commit"
 [[ "$GPU_COUNT" == "2" ]] || die "this harness requires exactly two GPUs"
+[[ "$PREFILL_NIXL_SIDE_CHANNEL_PORT" =~ ^[1-9][0-9]*$ ]] || die "invalid prefill NIXL side-channel port"
+[[ "$DECODE_NIXL_SIDE_CHANNEL_PORT" =~ ^[1-9][0-9]*$ ]] || die "invalid decode NIXL side-channel port"
+[[ "$PREFILL_NIXL_SIDE_CHANNEL_PORT" != "$DECODE_NIXL_SIDE_CHANNEL_PORT" ]] \
+  || die "prefill and decode require distinct NIXL side-channel ports"
+[[ "$MIN_DRIVER_MAJOR" =~ ^[0-9]+$ ]] || die "MIN_DRIVER_MAJOR must be numeric"
+[[ "$REQUIRE_CUDA_P2P" == "0" || "$REQUIRE_CUDA_P2P" == "1" ]] || die "REQUIRE_CUDA_P2P must be 0 or 1"
+[[ "$REQUIRE_CUDA_IPC" == "0" || "$REQUIRE_CUDA_IPC" == "1" ]] || die "REQUIRE_CUDA_IPC must be 0 or 1"
 jq -e 'type == "array" and length > 0 and all(.[]; type == "string")' <<<"$NIXL_BACKENDS_JSON" >/dev/null \
   || die "NIXL_BACKENDS_JSON must be a non-empty JSON string array"
 
@@ -79,6 +94,14 @@ RDMA_RESOURCE_COUNT=$RDMA_RESOURCE_COUNT
 NIXL_BACKENDS_JSON=$NIXL_BACKENDS_JSON
 UCX_TLS=$UCX_TLS
 UCX_NET_DEVICES=$UCX_NET_DEVICES
+UCX_PROTO_INFO=$UCX_PROTO_INFO
+PREFILL_NIXL_SIDE_CHANNEL_PORT=$PREFILL_NIXL_SIDE_CHANNEL_PORT
+DECODE_NIXL_SIDE_CHANNEL_PORT=$DECODE_NIXL_SIDE_CHANNEL_PORT
+EXPECTED_GPU_NAME_SUBSTRING=$EXPECTED_GPU_NAME_SUBSTRING
+EXPECTED_COMPUTE_CAPABILITY=$EXPECTED_COMPUTE_CAPABILITY
+MIN_DRIVER_MAJOR=$MIN_DRIVER_MAJOR
+REQUIRE_CUDA_P2P=$REQUIRE_CUDA_P2P
+REQUIRE_CUDA_IPC=$REQUIRE_CUDA_IPC
 MAX_MODEL_LEN=$MAX_MODEL_LEN
 GPU_MEMORY_UTILIZATION=$GPU_MEMORY_UTILIZATION
 EOF
@@ -100,6 +123,12 @@ metadata:
 spec:
   restartPolicy: Never
   terminationGracePeriodSeconds: 20
+  nodeSelector:
+    kubernetes.io/arch: amd64
+  tolerations:
+  - key: nvidia.com/gpu
+    operator: Exists
+    effect: NoSchedule
   containers:
   - name: appliance
     image: ${DYNAMO_VLLM_IMAGE}
@@ -118,15 +147,61 @@ spec:
       grep -qx "VLLM_REVISION=${EXPECTED_VLLM_SHA}" /evidence/vllm-build.env
       sha256sum "\$(python3 -c 'import pathlib,vllm; print(pathlib.Path(vllm.__file__).resolve().parent / "vllm-rs")')" | tee /evidence/installed-vllm-rs.sha256
       nvidia-smi -L | tee /evidence/nvidia-smi-L.txt
+      nvidia-smi --query-gpu=index,name,uuid,driver_version,memory.total,pci.bus_id --format=csv,noheader \
+        | tee /evidence/nvidia-smi-query.txt
       nvidia-smi topo -m | tee /evidence/nvidia-smi-topo.txt
+      nvidia-smi topo -p2p p | tee /evidence/nvidia-smi-p2p-p.txt || true
       python3 - <<'PY' | tee /evidence/runtime-versions.txt
+      import os
       import pathlib
+      import subprocess
       import torch
       import vllm
+
+      expected_count = 2
+      expected_name = os.environ["EXPECTED_GPU_NAME_SUBSTRING"].lower()
+      expected_cc = tuple(map(int, os.environ["EXPECTED_COMPUTE_CAPABILITY"].split(".")))
+      minimum_driver_major = int(os.environ["MIN_DRIVER_MAJOR"])
+      require_p2p = os.environ["REQUIRE_CUDA_P2P"] == "1"
+
+      count = torch.cuda.device_count()
+      if count != expected_count:
+          raise RuntimeError(f"expected {expected_count} distinct visible GPUs, found {count}")
+      for index in range(count):
+          properties = torch.cuda.get_device_properties(index)
+          if expected_name not in properties.name.lower():
+              raise RuntimeError(f"GPU {index} is {properties.name!r}, expected name containing {expected_name!r}")
+          if torch.cuda.get_device_capability(index) != expected_cc:
+              raise RuntimeError(
+                  f"GPU {index} compute capability is {torch.cuda.get_device_capability(index)}, expected {expected_cc}"
+              )
+          if properties.total_memory < 44 * 1024**3:
+              raise RuntimeError(f"GPU {index} exposes only {properties.total_memory / 1024**3:.1f} GiB")
+      uuids = subprocess.check_output(
+          ["nvidia-smi", "--query-gpu=uuid", "--format=csv,noheader,nounits"], text=True
+      ).splitlines()
+      if len(set(uuids)) != expected_count:
+          raise RuntimeError(f"GPU allocation is not two unique physical devices: {uuids}")
+
+      driver = subprocess.check_output(
+          ["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"], text=True
+      ).splitlines()[0].strip()
+      if int(driver.split(".", 1)[0]) < minimum_driver_major:
+          raise RuntimeError(f"driver {driver} is older than required major {minimum_driver_major}")
+
+      peer_01 = torch.cuda.can_device_access_peer(0, 1)
+      peer_10 = torch.cuda.can_device_access_peer(1, 0)
+      if require_p2p and not (peer_01 and peer_10):
+          raise RuntimeError(f"CUDA PCIe peer access is unavailable: 0->1={peer_01}, 1->0={peer_10}")
+
       print(f"torch={torch.__version__}")
       print(f"torch_cuda={torch.version.cuda}")
       print(f"vllm={vllm.__version__}")
       print(f"vllm_path={pathlib.Path(vllm.__file__).resolve()}")
+      print(f"driver={driver}")
+      print(f"gpu_uuids={uuids}")
+      print(f"cuda_peer_access_0_to_1={peer_01}")
+      print(f"cuda_peer_access_1_to_0={peer_10}")
       try:
           import nixl
           print(f"nixl_path={pathlib.Path(nixl.__file__).resolve()}")
@@ -135,10 +210,12 @@ spec:
           raise
       PY
 
-      producer_config='{"kv_connector":"NixlConnector","kv_role":"kv_producer","kv_connector_extra_config":{"backends":${NIXL_BACKENDS_JSON}}}'
-      consumer_config='{"kv_connector":"NixlConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"backends":${NIXL_BACKENDS_JSON}}}'
+      producer_config='{"kv_connector":"NixlConnector","kv_role":"kv_producer","kv_load_failure_policy":"fail","kv_connector_extra_config":{"backends":${NIXL_BACKENDS_JSON}}}'
+      consumer_config='{"kv_connector":"NixlConnector","kv_role":"kv_consumer","kv_load_failure_policy":"fail","kv_connector_extra_config":{"backends":${NIXL_BACKENDS_JSON}}}'
 
       CUDA_VISIBLE_DEVICES=0 VLLM_USE_RUST_FRONTEND=1 \
+        VLLM_NIXL_SIDE_CHANNEL_HOST=127.0.0.1 \
+        VLLM_NIXL_SIDE_CHANNEL_PORT='${PREFILL_NIXL_SIDE_CHANNEL_PORT}' \
         vllm serve '${MODEL}' --host 0.0.0.0 --port 8101 --grpc-port 50051 \
         --served-model-name '${MODEL}' --max-model-len '${MAX_MODEL_LEN}' \
         --gpu-memory-utilization '${GPU_MEMORY_UTILIZATION}' --enforce-eager \
@@ -146,6 +223,8 @@ spec:
       prefill_pid=\$!
 
       CUDA_VISIBLE_DEVICES=1 VLLM_USE_RUST_FRONTEND=1 \
+        VLLM_NIXL_SIDE_CHANNEL_HOST=127.0.0.1 \
+        VLLM_NIXL_SIDE_CHANNEL_PORT='${DECODE_NIXL_SIDE_CHANNEL_PORT}' \
         vllm serve '${MODEL}' --host 0.0.0.0 --port 8102 --grpc-port 50052 \
         --served-model-name '${MODEL}' --max-model-len '${MAX_MODEL_LEN}' \
         --gpu-memory-utilization '${GPU_MEMORY_UTILIZATION}' --enforce-eager \
@@ -187,8 +266,18 @@ spec:
       value: "${UCX_TLS}"
     - name: UCX_NET_DEVICES
       value: "${UCX_NET_DEVICES}"
+    - name: UCX_PROTO_INFO
+      value: "${UCX_PROTO_INFO}"
     - name: NIXL_BACKENDS_JSON
       value: '${NIXL_BACKENDS_JSON}'
+    - name: EXPECTED_GPU_NAME_SUBSTRING
+      value: "${EXPECTED_GPU_NAME_SUBSTRING}"
+    - name: EXPECTED_COMPUTE_CAPABILITY
+      value: "${EXPECTED_COMPUTE_CAPABILITY}"
+    - name: MIN_DRIVER_MAJOR
+      value: "${MIN_DRIVER_MAJOR}"
+    - name: REQUIRE_CUDA_P2P
+      value: "${REQUIRE_CUDA_P2P}"
     resources:
       limits:
         ${GPU_RESOURCE_KEY}: "${GPU_COUNT}"
@@ -248,19 +337,6 @@ printf '%s\n' "$actual_image_id" >"$RUN_DIR/actual-image-id.txt"
 kubectl -n "$NAMESPACE" exec "$POD_NAME" -- curl -fsS http://127.0.0.1:8101/metrics >"$RUN_DIR/prefill.metrics.before"
 kubectl -n "$NAMESPACE" exec "$POD_NAME" -- curl -fsS http://127.0.0.1:8102/metrics >"$RUN_DIR/decode.metrics.before"
 
-request_body="$(jq -cn --arg model "$MODEL" '{model:$model,prompt:"Explain why KV transfer must be measured, not inferred.",max_tokens:32,temperature:0,stream:false}')"
-printf '%s\n' "$request_body" >"$RUN_DIR/request.json"
-kubectl -n "$NAMESPACE" exec "$POD_NAME" -- \
-  curl -fsS --max-time 300 -H 'content-type: application/json' \
-  -d "$request_body" http://127.0.0.1:8000/v1/completions >"$RUN_DIR/response.json"
-jq -e '.choices[0].text | type == "string"' "$RUN_DIR/response.json" >/dev/null \
-  || die "frontend response does not contain completion text"
-
-# Give asynchronous connector telemetry time to reach the metrics endpoint.
-sleep 5
-kubectl -n "$NAMESPACE" exec "$POD_NAME" -- curl -fsS http://127.0.0.1:8101/metrics >"$RUN_DIR/prefill.metrics.after"
-kubectl -n "$NAMESPACE" exec "$POD_NAME" -- curl -fsS http://127.0.0.1:8102/metrics >"$RUN_DIR/decode.metrics.after"
-
 metric_total() {
   local pattern="$1"
   shift
@@ -268,14 +344,46 @@ metric_total() {
 }
 
 before_bytes="$(metric_total 'vllm:nixl_bytes_transferred_sum' "$RUN_DIR/prefill.metrics.before" "$RUN_DIR/decode.metrics.before")"
-after_bytes="$(metric_total 'vllm:nixl_bytes_transferred_sum' "$RUN_DIR/prefill.metrics.after" "$RUN_DIR/decode.metrics.after")"
 before_transfers="$(metric_total 'vllm:nixl_bytes_transferred_count' "$RUN_DIR/prefill.metrics.before" "$RUN_DIR/decode.metrics.before")"
-after_transfers="$(metric_total 'vllm:nixl_bytes_transferred_count' "$RUN_DIR/prefill.metrics.after" "$RUN_DIR/decode.metrics.after")"
 before_failures="$(metric_total 'vllm:nixl_num_failed_transfers_total' "$RUN_DIR/prefill.metrics.before" "$RUN_DIR/decode.metrics.before")"
-after_failures="$(metric_total 'vllm:nixl_num_failed_transfers_total' "$RUN_DIR/prefill.metrics.after" "$RUN_DIR/decode.metrics.after")"
+
+request_body="$(jq -cn --arg model "$MODEL" \
+  '{model:$model,prompt:([range(0;64) | "KV transfer validation requires real cache blocks."] | join(" ")),max_tokens:32,temperature:0,stream:false}')"
+printf '%s\n' "$request_body" >"$RUN_DIR/request.json"
+kubectl -n "$NAMESPACE" exec "$POD_NAME" -- \
+  curl -fsS --max-time 300 -H 'content-type: application/json' \
+  -d "$request_body" http://127.0.0.1:8000/v1/completions >"$RUN_DIR/response.json"
+jq -e '.choices[0].text | type == "string"' "$RUN_DIR/response.json" >/dev/null \
+  || die "frontend response does not contain completion text"
+jq -e '.usage.prompt_tokens >= 128' "$RUN_DIR/response.json" >/dev/null \
+  || die "validation prompt did not create enough KV blocks"
+
+# Connector stats cross process boundaries asynchronously. Poll for up to one
+# minute instead of sampling once and misclassifying a delayed update.
+after_bytes="$before_bytes"
+after_transfers="$before_transfers"
+after_failures="$before_failures"
+for _ in $(seq 1 30); do
+  sleep 2
+  kubectl -n "$NAMESPACE" exec "$POD_NAME" -- curl -fsS http://127.0.0.1:8101/metrics >"$RUN_DIR/prefill.metrics.after"
+  kubectl -n "$NAMESPACE" exec "$POD_NAME" -- curl -fsS http://127.0.0.1:8102/metrics >"$RUN_DIR/decode.metrics.after"
+  after_bytes="$(metric_total 'vllm:nixl_bytes_transferred_sum' "$RUN_DIR/prefill.metrics.after" "$RUN_DIR/decode.metrics.after")"
+  after_transfers="$(metric_total 'vllm:nixl_bytes_transferred_count' "$RUN_DIR/prefill.metrics.after" "$RUN_DIR/decode.metrics.after")"
+  after_failures="$(metric_total 'vllm:nixl_num_failed_transfers_total' "$RUN_DIR/prefill.metrics.after" "$RUN_DIR/decode.metrics.after")"
+  if awk -v before="$before_bytes" -v after="$after_bytes" 'BEGIN { exit !(after > before && after > 0) }' \
+    && awk -v before="$before_transfers" -v after="$after_transfers" 'BEGIN { exit !(after > before && after > 0) }'; then
+    break
+  fi
+done
 
 kubectl -n "$NAMESPACE" exec "$POD_NAME" -- tar -C /evidence -czf - . >"$RUN_DIR/pod-evidence.tar.gz"
 kubectl -n "$NAMESPACE" logs "$POD_NAME" >"$RUN_DIR/pod.log" 2>&1 || true
+kubectl -n "$NAMESPACE" exec "$POD_NAME" -- \
+  sh -c 'grep -hi "cuda_ipc" /evidence/prefill.log /evidence/decode.log || true' \
+  >"$RUN_DIR/ucx-cuda-ipc.txt"
+
+cuda_ipc_seen=0
+[[ -s "$RUN_DIR/ucx-cuda-ipc.txt" ]] && cuda_ipc_seen=1
 
 verdict="PASS"
 reason="role discovery, inference, and positive NIXL transfer telemetry succeeded"
@@ -285,6 +393,10 @@ awk -v before="$before_transfers" -v after="$after_transfers" 'BEGIN { exit !(af
   || { verdict="INCONCLUSIVE"; reason="NIXL successful-transfer telemetry did not increase"; }
 awk -v before="$before_failures" -v after="$after_failures" 'BEGIN { exit !(after == before) }' \
   || { verdict="FAIL"; reason="NIXL failure counter increased"; }
+if [[ "$REQUIRE_CUDA_IPC" == "1" && "$cuda_ipc_seen" != "1" && "$verdict" == "PASS" ]]; then
+  verdict="INCONCLUSIVE"
+  reason="NIXL transferred KV but UCX did not report the expected L40S cuda_ipc path"
+fi
 
 cat >"$RUN_DIR/summary.txt" <<EOF
 verdict=$verdict
@@ -298,6 +410,7 @@ nixl_transfers_before=$before_transfers
 nixl_transfers_after=$after_transfers
 nixl_failures_before=$before_failures
 nixl_failures_after=$after_failures
+cuda_ipc_seen=$cuda_ipc_seen
 EOF
 
 tar -C "$ARTIFACT_ROOT" -czf "${RUN_DIR}.tar.gz" "$(basename "$RUN_DIR")"

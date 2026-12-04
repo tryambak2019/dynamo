@@ -28,9 +28,21 @@ EXPECTED_VLLM_SHA='38f5888f8ad77616cd3f56bec050c28324346864' \
 bash ./run_vllm_direct_pd_k8s.sh
 ```
 
-The default profile requests two GPUs in one pod and uses NIXL's UCX backend
-with CUDA IPC. For an RDMA cluster, additionally set the cluster's resource and
-UCX selection, for example:
+The default profile requests two distinct full L40S GPUs in one Linux AMD64 pod
+and uses NIXL's UCX backend with CUDA IPC over PCIe. It verifies compute
+capability 8.9, at least 44 GiB visible memory per GPU, driver major 580 or
+newer, bidirectional CUDA peer access, unique GPU UUIDs, distinct NIXL handshake
+ports, and an observed `cuda_ipc` UCX protocol. L40S has no NVLink and no MIG,
+so do not use MIG, time-sliced, or MPS resources for this validation.
+
+The Kubernetes node needs NVIDIA Container Toolkit and the NVIDIA device plugin
+with at least two allocatable `nvidia.com/gpu` resources. The image uses CUDA
+13.2.1; R595 or newer is preferred, while R580 is the CUDA 13.x compatibility
+minimum. The public Qwen model also requires outbound Hugging Face access unless
+it is already present in the node/container cache.
+
+For a separate cross-node RDMA campaign, additionally set the cluster's resource
+and UCX selection, for example:
 
 ```bash
 RDMA_RESOURCE_KEY='rdma/rdma_shared_device_a' \
@@ -43,6 +55,15 @@ bash ./run_vllm_direct_pd_k8s.sh
 Do not copy SGLang/Mooncake-specific variables such as
 `SGLANG_TCP_STORE_PORT` or `MOONCAKE_IB_DEVICE` into this test.
 
+Before running, confirm the target node exposes two full GPUs and peer access:
+
+```bash
+kubectl get nodes -o custom-columns=NAME:.metadata.name,GPU:.status.allocatable.nvidia\.com/gpu
+nvidia-smi --query-gpu=name,uuid,driver_version,memory.total,pci.bus_id --format=csv
+nvidia-smi topo -m
+nvidia-smi topo -p2p p
+```
+
 ## Verdict contract
 
 `PASS` requires all of the following:
@@ -51,8 +72,10 @@ Do not copy SGLang/Mooncake-specific variables such as
 - embedded Dynamo and vLLM revisions equal the expected commits;
 - both engines and the direct frontend become healthy;
 - a completion through the Dynamo frontend succeeds;
+- the prompt contains enough tokens to transfer complete KV blocks;
 - `vllm:nixl_bytes_transferred` and its successful-transfer count increase;
-- `vllm:nixl_num_failed_transfers` does not increase.
+- `vllm:nixl_num_failed_transfers` does not increase;
+- UCX reports the expected `cuda_ipc` transport on the two-L40S same-node run.
 
 If requests succeed but transfer telemetry does not increase, the result is
 `INCONCLUSIVE`, not a successful P/D transfer. The harness writes a local
@@ -70,3 +93,14 @@ The evidence is intended to let the reviewer confirm these two semantics:
 
 The upstream vLLM PR should be opened first. The Dynamo PR should then reference
 it as a dependency and reference ai-dynamo/dynamo issue 18792.
+
+## Configuration references
+
+- [NVIDIA L40S specifications](https://www.nvidia.com/en-us/data-center/l40s/)
+  (48 GB, PCIe Gen4 x16, no NVLink, no MIG)
+- [NVIDIA CUDA compatibility](https://docs.nvidia.com/deploy/cuda-compatibility/latest/595/minor-version-compatibility.html)
+  (CUDA 13.x requires driver 580 or newer)
+- [vLLM NixlConnector guide](https://docs.vllm.ai/en/latest/features/nixl_connector_usage/)
+  (unique side-channel ports, UCX configuration, roles, failure policy, and metrics)
+- [NVIDIA Kubernetes device plugin](https://github.com/NVIDIA/k8s-device-plugin)
+  (`nvidia.com/gpu`, NVIDIA Container Toolkit, and runtime prerequisites)
