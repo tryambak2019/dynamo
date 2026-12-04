@@ -86,23 +86,28 @@ metrics.
 ## Evidence and cleanup
 
 Every invocation creates exactly one timestamped directory under
-`ARTIFACT_ROOT` (the current directory by default) and a sibling `.tar.gz`
-archive. An EXIT trap collects all evidence that is still available on success,
-test failure, startup timeout, scheduling failure, or interruption. The
+`ARTIFACT_ROOT` (the current directory by default). It does not create or ask
+the reviewer to upload an archive. An EXIT trap collects all evidence that is
+still available on success, test failure, startup timeout, scheduling failure,
+or interruption. The
 container also emits the last 2,000 lines of the prefill, decode, and frontend
 logs to the Kubernetes pod log before it exits, so engine logs survive even
 when `kubectl exec` is no longer possible.
 
-The archive includes `summary.txt`, `hygiene.txt`, the requested and actual pod
-manifests, namespace state, pod description, events, timestamped pod logs,
-in-container evidence, metrics, and interconnect diagnostics. The final output
-prints the exact evidence directory and archive paths and whether the namespace
-was deleted, kept, or failed deletion.
+Following the fixed-slot-recovery harness pattern, the command line prints JSON
+timeline events while the run progresses, a compact request result and NIXL
+verdict at the end, and bounded log tails on failure. It then prints exact
+commands for inspecting only the requested response, timeline, frontend,
+prefill, or decode log. Full evidence remains as ordinary files in the one run
+directory: `evidence.json`, `timeline.jsonl`, `summary.txt`, `hygiene.txt`, the
+requested and actual pod manifests, namespace state, pod description, events,
+timestamped pod logs, metrics, and interconnect diagnostics.
 
 By default, the harness waits for namespace deletion after evidence collection.
-Set `KEEP_RESOURCES=1` only for live debugging. After review, delete the exact
-local directory and archive printed by the harness. Kubernetes namespace
-cleanup does not remove the image from the node container runtime's cache.
+Set `KEEP_RESOURCES=1` only for live debugging. No evidence upload is required;
+after review, delete the exact local directory printed by the harness.
+Kubernetes namespace cleanup does not remove the image from the node container
+runtime's cache.
 
 ## Requested reviewer confirmation
 

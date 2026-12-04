@@ -116,9 +116,18 @@ jobs:
           # preserve the complete vLLM Rust workspace rather than extracting
           # the proto member into an invalid standalone crate.
           cp -a vllm-source/rust dynamo-source/lib/vllm-rust
+          # Cargo otherwise assigns every descendant below dynamo-source to
+          # Dynamo's outer workspace, bypassing vLLM's nested workspace and
+          # breaking the proto crate's workspace-inherited dependencies.
+          sed -i '/^\[workspace\]$/a exclude = ["lib/vllm-rust"]' dynamo-source/Cargo.toml
           printf '\n[patch.crates-io]\nvllm-proto = { path = "lib/vllm-rust/proto" }\n' >> dynamo-source/Cargo.toml
           printf '\n[patch.crates-io]\nvllm-proto = { path = "../../vllm-rust/proto" }\n' >> dynamo-source/lib/bindings/python/Cargo.toml
           test "$(sed -n 's/^version = "\([^"]*\)"/\1/p' dynamo-source/lib/vllm-rust/proto/Cargo.toml | head -1)" = "0.8.0"
+          cargo metadata --locked --format-version 1 \
+            --manifest-path dynamo-source/lib/bindings/python/Cargo.toml \
+            > /tmp/dynamo-vllm-metadata.json
+          jq -e '.packages[] | select(.name == "vllm-proto" and .version == "0.8.0")' \
+            /tmp/dynamo-vllm-metadata.json >/dev/null
           printf '%s\n' \
             "DYNAMO_REVISION=${DYNAMO_REVISION}" \
             "DYNAMO_PARENT_REVISION=${DYNAMO_PARENT_REVISION}" \

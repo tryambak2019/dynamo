@@ -8,7 +8,7 @@
 
 set -Eeuo pipefail
 
-readonly SCRIPT_VERSION="2"
+readonly SCRIPT_VERSION="3"
 readonly DEFAULT_DYNAMO_SHA="1a3d7eccb7ac71131dae746d12fd88ba59db1ad3"
 readonly DEFAULT_VLLM_SHA="38f5888f8ad77616cd3f56bec050c28324346864"
 
@@ -43,6 +43,7 @@ RENDER_ONLY="${RENDER_ONLY:-0}"
 ARTIFACT_ROOT="${ARTIFACT_ROOT:-$PWD}"
 RUN_DIR="${ARTIFACT_ROOT}/vllm-direct-18792-${NAMESPACE}"
 STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+RUN_STARTED_SECONDS=$SECONDS
 NAMESPACE_CREATED=0
 POD_APPLIED=0
 FAILURE_REASON=""
@@ -83,6 +84,19 @@ record_error() {
   LAST_ERROR_LINE="${BASH_LINENO[0]:-unknown}"
 }
 
+emit_event() {
+  local event="$1"
+  local details="${2-}"
+  [[ -n "$details" ]] || details='{}'
+  jq -cn \
+    --arg timestamp "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    --arg event "$event" \
+    --argjson elapsed_seconds "$((SECONDS - RUN_STARTED_SECONDS))" \
+    --argjson details "$details" \
+    '{timestamp:$timestamp,elapsed_seconds:$elapsed_seconds,event:$event} + $details' \
+    | tee -a "$RUN_DIR/timeline.jsonl"
+}
+
 collect_evidence() {
   local exit_status="$1"
   local pod_phase="unknown"
@@ -98,11 +112,14 @@ collect_evidence() {
     kubectl -n "$NAMESPACE" logs "$POD_NAME" --timestamps >"$RUN_DIR/pod.log" 2>&1 || true
     pod_phase="$(kubectl -n "$NAMESPACE" get pod "$POD_NAME" -o jsonpath='{.status.phase}' 2>/dev/null || true)"
 
-    # A running container can provide the complete evidence volume. If it has
-    # already exited, its EXIT trap emits the tails of all three process logs
-    # into pod.log instead.
-    kubectl -n "$NAMESPACE" exec "$POD_NAME" -- tar -C /evidence -czf - . \
-      >"$RUN_DIR/pod-evidence.tar.gz" 2>"$RUN_DIR/pod-evidence.error.txt" || true
+    # A running container can provide the complete evidence volume as ordinary
+    # files for on-demand inspection. If it has already exited, its EXIT trap
+    # emits the tails of all three process logs into pod.log instead.
+    mkdir -p "$RUN_DIR/container-evidence"
+    {
+      kubectl -n "$NAMESPACE" exec "$POD_NAME" -- tar -C /evidence -cf - . \
+        | tar -C "$RUN_DIR/container-evidence" -xf -
+    } 2>"$RUN_DIR/container-evidence.error.txt" || true
     kubectl -n "$NAMESPACE" exec "$POD_NAME" -- sh -c '
       echo "proc_cmdline=$(cat /proc/cmdline 2>/dev/null || true)"
       echo "iommu_groups=$(find /sys/kernel/iommu_groups -mindepth 1 -maxdepth 1 2>/dev/null | wc -l)"
@@ -127,6 +144,42 @@ finished_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 EOF
 }
 
+print_terminal_report() {
+  local exit_status="$1"
+  echo
+  echo "=== vLLM direct-mode validation result ==="
+  cat "$RUN_DIR/summary.txt"
+  if [[ -s "$RUN_DIR/response.json" ]]; then
+    echo
+    echo "=== Request result ==="
+    jq '{id,model,usage,finish_reason:.choices[0].finish_reason,text_preview:(.choices[0].text[:240])}' \
+      "$RUN_DIR/response.json" 2>/dev/null || true
+  fi
+  if [[ "$exit_status" != "0" ]]; then
+    echo
+    echo "=== Failure log tail ==="
+    if [[ -s "$RUN_DIR/container-evidence/frontend.log" ]]; then
+      for log_file in prefill.log decode.log frontend.log; do
+        echo "--- $log_file (last 200 lines) ---"
+        tail -n 200 "$RUN_DIR/container-evidence/$log_file" 2>/dev/null || true
+      done
+    else
+      tail -n 600 "$RUN_DIR/pod.log" 2>/dev/null || true
+    fi
+  fi
+  echo
+  echo "=== On-demand evidence ==="
+  printf 'Summary:      sed -n '\''1,240p'\'' %q\n' "$RUN_DIR/summary.txt"
+  printf 'Timeline:     jq . %q\n' "$RUN_DIR/timeline.jsonl"
+  printf 'Request:      jq . %q\n' "$RUN_DIR/request.json"
+  printf 'Response:     jq . %q\n' "$RUN_DIR/response.json"
+  printf 'Frontend log: sed -n '\''1,240p'\'' %q\n' "$RUN_DIR/container-evidence/frontend.log"
+  printf 'Prefill log:  sed -n '\''1,240p'\'' %q\n' "$RUN_DIR/container-evidence/prefill.log"
+  printf 'Decode log:   sed -n '\''1,240p'\'' %q\n' "$RUN_DIR/container-evidence/decode.log"
+  echo "All local evidence: $RUN_DIR"
+  echo "No evidence upload is required; delete this exact directory after review."
+}
+
 cleanup() {
   if [[ "$NAMESPACE_CREATED" != "1" ]]; then
     NAMESPACE_DISPOSITION="not-created"
@@ -147,24 +200,29 @@ finalize() {
   set +e
   collect_evidence "$exit_status"
   cleanup
+  emit_event "namespace_cleanup" "$(jq -cn --arg disposition "$NAMESPACE_DISPOSITION" '{namespace_disposition:$disposition}')"
   cat >"$RUN_DIR/hygiene.txt" <<EOF
 local_evidence_directory=$RUN_DIR
-local_evidence_archive=${RUN_DIR}.tar.gz
 namespace=$NAMESPACE
 namespace_disposition=$NAMESPACE_DISPOSITION
 node_container_image_cache=not_removed
 EOF
-  if ! tar -C "$ARTIFACT_ROOT" -czf "${RUN_DIR}.tar.gz" "$(basename "$RUN_DIR")"; then
-    echo "ERROR: could not create evidence archive ${RUN_DIR}.tar.gz" >&2
-    [[ "$exit_status" == "0" ]] && exit_status=3
-  fi
   if [[ "$NAMESPACE_DISPOSITION" == "delete-failed" && "$exit_status" == "0" ]]; then
     exit_status=4
   fi
-  echo "Evidence directory: $RUN_DIR"
-  echo "Evidence archive: ${RUN_DIR}.tar.gz"
-  echo "Namespace disposition: $NAMESPACE_DISPOSITION"
-  echo "Hygiene: delete the exact evidence directory and archive above after review."
+  cat >>"$RUN_DIR/summary.txt" <<EOF
+final_exit_status=$exit_status
+namespace_disposition=$NAMESPACE_DISPOSITION
+EOF
+  emit_event "run_finished" "$(jq -cn --argjson exit_status "$exit_status" '{harness_exit_status:$exit_status}')"
+  jq -n \
+    --arg run_directory "$RUN_DIR" \
+    --arg namespace "$NAMESPACE" \
+    --arg namespace_disposition "$NAMESPACE_DISPOSITION" \
+    --slurpfile timeline "$RUN_DIR/timeline.jsonl" \
+    '{run_directory:$run_directory,namespace:$namespace,namespace_disposition:$namespace_disposition,timeline:$timeline}' \
+    >"$RUN_DIR/evidence.json" 2>/dev/null || true
+  print_terminal_report "$exit_status"
   exit "$exit_status"
 }
 
@@ -172,6 +230,7 @@ trap record_error ERR
 trap finalize EXIT
 trap 'FAILURE_REASON="interrupted by SIGINT"; exit 130' INT
 trap 'FAILURE_REASON="interrupted by SIGTERM"; exit 143' TERM
+emit_event "run_started" "$(jq -cn --arg image "$DYNAMO_VLLM_IMAGE" --arg model "$MODEL" '{image:$image,model:$model}')"
 
 cat >"$RUN_DIR/run.env" <<EOF
 SCRIPT_VERSION=$SCRIPT_VERSION
@@ -408,14 +467,21 @@ EOF
 
 if [[ "$RENDER_ONLY" == "1" ]]; then
   echo "Rendered manifest: $RUN_DIR/pod.yaml"
+  cat >"$RUN_DIR/summary.txt" <<EOF
+verdict=RENDERED
+reason=manifest rendered without creating Kubernetes resources
+EOF
+  emit_event "manifest_rendered" "$(jq -cn --arg manifest "$RUN_DIR/pod.yaml" '{manifest:$manifest}')"
   KEEP_RESOURCES=1
   exit 0
 fi
 
 kubectl create namespace "$NAMESPACE" >/dev/null
 NAMESPACE_CREATED=1
+emit_event "namespace_created" "$(jq -cn --arg namespace "$NAMESPACE" '{namespace:$namespace}')"
 kubectl apply -f "$RUN_DIR/pod.yaml" >/dev/null
 POD_APPLIED=1
+emit_event "pod_applied" "$(jq -cn --arg pod "$POD_NAME" '{pod:$pod}')"
 
 deadline=$((SECONDS + STARTUP_TIMEOUT_SECONDS))
 while (( SECONDS < deadline )); do
@@ -430,6 +496,7 @@ while (( SECONDS < deadline )); do
 done
 kubectl -n "$NAMESPACE" exec "$POD_NAME" -- test -f /evidence/ready >/dev/null 2>&1 \
   || die "startup exceeded ${STARTUP_TIMEOUT_SECONDS}s"
+emit_event "services_ready"
 
 kubectl -n "$NAMESPACE" get pod "$POD_NAME" -o yaml >"$RUN_DIR/pod.actual.yaml"
 kubectl -n "$NAMESPACE" describe pod "$POD_NAME" >"$RUN_DIR/pod.describe.txt"
@@ -439,6 +506,7 @@ actual_image_id="$(kubectl -n "$NAMESPACE" get pod "$POD_NAME" -o jsonpath='{.st
 printf '%s\n' "$actual_image_id" >"$RUN_DIR/actual-image-id.txt"
 [[ "$actual_image_id" == *@"$EXPECTED_IMAGE_ID" || "$actual_image_id" == "$EXPECTED_IMAGE_ID" ]] \
   || die "running imageID $actual_image_id does not match $EXPECTED_IMAGE_ID"
+emit_event "image_verified" "$(jq -cn --arg image_id "$actual_image_id" '{image_id:$image_id}')"
 
 kubectl -n "$NAMESPACE" exec "$POD_NAME" -- curl -fsS http://127.0.0.1:8101/metrics >"$RUN_DIR/prefill.metrics.before"
 kubectl -n "$NAMESPACE" exec "$POD_NAME" -- curl -fsS http://127.0.0.1:8102/metrics >"$RUN_DIR/decode.metrics.before"
@@ -463,6 +531,7 @@ jq -e '.choices[0].text | type == "string"' "$RUN_DIR/response.json" >/dev/null 
   || die "frontend response does not contain completion text"
 jq -e '.usage.prompt_tokens >= 128' "$RUN_DIR/response.json" >/dev/null \
   || die "validation prompt did not create enough KV blocks"
+emit_event "completion_succeeded" "$(jq -c '{request_id:.id,prompt_tokens:.usage.prompt_tokens,completion_tokens:.usage.completion_tokens,finish_reason:.choices[0].finish_reason}' "$RUN_DIR/response.json")"
 
 # Connector stats cross process boundaries asynchronously. Poll for up to one
 # minute instead of sampling once and misclassifying a delayed update.
@@ -519,7 +588,17 @@ nixl_failures_after=$after_failures
 cuda_ipc_seen=$cuda_ipc_seen
 EOF
 
-cat "$RUN_DIR/summary.txt"
+emit_event "validation_completed" "$(jq -cn \
+  --arg verdict "$verdict" \
+  --arg reason "$reason" \
+  --argjson nixl_bytes_before "$before_bytes" \
+  --argjson nixl_bytes_after "$after_bytes" \
+  --argjson nixl_transfers_before "$before_transfers" \
+  --argjson nixl_transfers_after "$after_transfers" \
+  --argjson nixl_failures_before "$before_failures" \
+  --argjson nixl_failures_after "$after_failures" \
+  --argjson cuda_ipc_seen "$cuda_ipc_seen" \
+  '{verdict:$verdict,reason:$reason,nixl_bytes:{before:$nixl_bytes_before,after:$nixl_bytes_after},nixl_transfers:{before:$nixl_transfers_before,after:$nixl_transfers_after},nixl_failures:{before:$nixl_failures_before,after:$nixl_failures_after},cuda_ipc_seen:($cuda_ipc_seen == 1)}')"
 
 if [[ "$verdict" != "PASS" ]]; then
   FAILURE_REASON="$reason"
