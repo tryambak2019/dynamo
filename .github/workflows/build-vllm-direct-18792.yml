@@ -164,6 +164,7 @@ jobs:
           build-args: |
             RUNTIME_IMAGE=${{ env.IMAGE_NAME }}
             RUNTIME_IMAGE_TAG=vllm-${{ env.VLLM_REVISION }}
+            ENABLE_GPU_MEMORY_SERVICE=false
             USE_SCCACHE=false
             CARGO_BUILD_JOBS=4
           labels: |
