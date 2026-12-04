@@ -83,6 +83,7 @@ RUN set -eux; \
     wheel="$(find . -maxdepth 1 -name 'ai_dynamo_runtime-*.whl' -print -quit)"; \
     test -n "${wheel}"; \
     uv pip install --system --no-deps --reinstall "${wheel}"; \
+    cd /; \
     rm -rf /tmp/dynamo-wheels; \
     grep -qx "DYNAMO_REVISION=${DYNAMO_REVISION}" /workspace/lib/direct-validation-build.env; \
     grep -qx "VLLM_REVISION=${VLLM_REVISION}" /workspace/lib/direct-validation-build.env; \
