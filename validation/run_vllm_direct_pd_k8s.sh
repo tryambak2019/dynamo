@@ -8,7 +8,7 @@
 
 set -Eeuo pipefail
 
-readonly SCRIPT_VERSION="3"
+readonly SCRIPT_VERSION="4"
 readonly DEFAULT_DYNAMO_SHA="1a3d7eccb7ac71131dae746d12fd88ba59db1ad3"
 readonly DEFAULT_VLLM_SHA="38f5888f8ad77616cd3f56bec050c28324346864"
 
@@ -551,7 +551,6 @@ for _ in $(seq 1 30); do
   fi
 done
 
-kubectl -n "$NAMESPACE" exec "$POD_NAME" -- tar -C /evidence -czf - . >"$RUN_DIR/pod-evidence.tar.gz"
 kubectl -n "$NAMESPACE" logs "$POD_NAME" >"$RUN_DIR/pod.log" 2>&1 || true
 kubectl -n "$NAMESPACE" exec "$POD_NAME" -- \
   sh -c 'grep -hi "cuda_ipc" /evidence/prefill.log /evidence/decode.log || true' \

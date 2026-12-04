@@ -86,13 +86,12 @@ metrics.
 ## Evidence and cleanup
 
 Every invocation creates exactly one timestamped directory under
-`ARTIFACT_ROOT` (the current directory by default). It does not create or ask
-the reviewer to upload an archive. An EXIT trap collects all evidence that is
-still available on success, test failure, startup timeout, scheduling failure,
-or interruption. The
-container also emits the last 2,000 lines of the prefill, decode, and frontend
-logs to the Kubernetes pod log before it exits, so engine logs survive even
-when `kubectl exec` is no longer possible.
+`ARTIFACT_ROOT` (the current directory by default). It creates no compressed
+archive and does not ask the reviewer to upload evidence. An EXIT trap collects
+all evidence that is still available on success, test failure, startup timeout,
+scheduling failure, or interruption. The container also emits the last 2,000
+lines of the prefill, decode, and frontend logs to the Kubernetes pod log before
+it exits, so engine logs survive even when `kubectl exec` is no longer possible.
 
 Following the fixed-slot-recovery harness pattern, the command line prints JSON
 timeline events while the run progresses, a compact request result and NIXL
