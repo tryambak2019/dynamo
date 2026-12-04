@@ -51,8 +51,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
          --features 'kv-indexer,slot-tracker,select-service,mm-routing,ais-forward-pass,request-trace-s3,nvtx' \
          --out /opt/dynamo-wheels \
     && test "$(find /opt/dynamo-wheels -maxdepth 1 -name 'ai_dynamo_runtime-*.whl' | wc -l)" = 1 \
-    && sha256sum /opt/dynamo-wheels/ai_dynamo_runtime-*.whl \
-         > /opt/dynamo-wheels/ai-dynamo-runtime.sha256
+    && cd /opt/dynamo-wheels \
+    && sha256sum ai_dynamo_runtime-*.whl \
+         > ai-dynamo-runtime.sha256
 
 # Push this target separately. A runner recycle after this point can resume from
 # the immutable wheel image without recompiling Dynamo or vLLM.
