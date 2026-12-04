@@ -42,8 +42,16 @@ KEEP_RESOURCES="${KEEP_RESOURCES:-0}"
 RENDER_ONLY="${RENDER_ONLY:-0}"
 ARTIFACT_ROOT="${ARTIFACT_ROOT:-$PWD}"
 RUN_DIR="${ARTIFACT_ROOT}/vllm-direct-18792-${NAMESPACE}"
+STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+NAMESPACE_CREATED=0
+POD_APPLIED=0
+FAILURE_REASON=""
+LAST_ERROR_LINE=""
+LAST_ERROR_STATUS=""
+NAMESPACE_DISPOSITION="not-created"
 
 die() {
+  FAILURE_REASON="$*"
   echo "ERROR: $*" >&2
   exit 1
 }
@@ -70,14 +78,100 @@ jq -e 'type == "array" and length > 0 and all(.[]; type == "string")' <<<"$NIXL_
 
 mkdir -p "$RUN_DIR"
 
+record_error() {
+  LAST_ERROR_STATUS="$?"
+  LAST_ERROR_LINE="${BASH_LINENO[0]:-unknown}"
+}
+
+collect_evidence() {
+  local exit_status="$1"
+  local pod_phase="unknown"
+
+  if [[ "$NAMESPACE_CREATED" == "1" ]]; then
+    kubectl get namespace "$NAMESPACE" -o yaml >"$RUN_DIR/namespace.actual.yaml" 2>&1 || true
+    kubectl -n "$NAMESPACE" get events --sort-by=.lastTimestamp >"$RUN_DIR/events.txt" 2>&1 || true
+  fi
+
+  if [[ "$POD_APPLIED" == "1" ]]; then
+    kubectl -n "$NAMESPACE" get pod "$POD_NAME" -o yaml >"$RUN_DIR/pod.actual.yaml" 2>&1 || true
+    kubectl -n "$NAMESPACE" describe pod "$POD_NAME" >"$RUN_DIR/pod.describe.txt" 2>&1 || true
+    kubectl -n "$NAMESPACE" logs "$POD_NAME" --timestamps >"$RUN_DIR/pod.log" 2>&1 || true
+    pod_phase="$(kubectl -n "$NAMESPACE" get pod "$POD_NAME" -o jsonpath='{.status.phase}' 2>/dev/null || true)"
+
+    # A running container can provide the complete evidence volume. If it has
+    # already exited, its EXIT trap emits the tails of all three process logs
+    # into pod.log instead.
+    kubectl -n "$NAMESPACE" exec "$POD_NAME" -- tar -C /evidence -czf - . \
+      >"$RUN_DIR/pod-evidence.tar.gz" 2>"$RUN_DIR/pod-evidence.error.txt" || true
+    kubectl -n "$NAMESPACE" exec "$POD_NAME" -- sh -c '
+      echo "proc_cmdline=$(cat /proc/cmdline 2>/dev/null || true)"
+      echo "iommu_groups=$(find /sys/kernel/iommu_groups -mindepth 1 -maxdepth 1 2>/dev/null | wc -l)"
+      command -v lspci >/dev/null && lspci -tv || true
+      command -v lsmod >/dev/null && lsmod | grep -E "nvidia_peermem|nvidia" || true
+    ' >"$RUN_DIR/interconnect-host-view.txt" 2>&1 || true
+  fi
+
+  if [[ ! -f "$RUN_DIR/summary.txt" ]]; then
+    cat >"$RUN_DIR/summary.txt" <<EOF
+verdict=ERROR
+reason=${FAILURE_REASON:-harness exited before producing a semantic verdict}
+EOF
+  fi
+  cat >>"$RUN_DIR/summary.txt" <<EOF
+harness_exit_status=$exit_status
+last_error_status=${LAST_ERROR_STATUS:-none}
+last_error_line=${LAST_ERROR_LINE:-none}
+pod_phase=${pod_phase:-unknown}
+started_at=$STARTED_AT
+finished_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+EOF
+}
+
 cleanup() {
-  if [[ "$KEEP_RESOURCES" != "1" ]]; then
-    kubectl delete namespace "$NAMESPACE" --ignore-not-found --wait=false >/dev/null 2>&1 || true
-  else
+  if [[ "$NAMESPACE_CREATED" != "1" ]]; then
+    NAMESPACE_DISPOSITION="not-created"
+  elif [[ "$KEEP_RESOURCES" == "1" ]]; then
+    NAMESPACE_DISPOSITION="kept"
     echo "Keeping namespace $NAMESPACE"
+  elif kubectl delete namespace "$NAMESPACE" --ignore-not-found --wait=true --timeout=120s \
+    >"$RUN_DIR/namespace.delete.txt" 2>&1; then
+    NAMESPACE_DISPOSITION="deleted"
+  else
+    NAMESPACE_DISPOSITION="delete-failed"
   fi
 }
-trap cleanup EXIT
+
+finalize() {
+  local exit_status="$?"
+  trap - EXIT ERR
+  set +e
+  collect_evidence "$exit_status"
+  cleanup
+  cat >"$RUN_DIR/hygiene.txt" <<EOF
+local_evidence_directory=$RUN_DIR
+local_evidence_archive=${RUN_DIR}.tar.gz
+namespace=$NAMESPACE
+namespace_disposition=$NAMESPACE_DISPOSITION
+node_container_image_cache=not_removed
+EOF
+  if ! tar -C "$ARTIFACT_ROOT" -czf "${RUN_DIR}.tar.gz" "$(basename "$RUN_DIR")"; then
+    echo "ERROR: could not create evidence archive ${RUN_DIR}.tar.gz" >&2
+    [[ "$exit_status" == "0" ]] && exit_status=3
+  fi
+  if [[ "$NAMESPACE_DISPOSITION" == "delete-failed" && "$exit_status" == "0" ]]; then
+    exit_status=4
+  fi
+  echo "Evidence directory: $RUN_DIR"
+  echo "Evidence archive: ${RUN_DIR}.tar.gz"
+  echo "Namespace disposition: $NAMESPACE_DISPOSITION"
+  echo "Hygiene: delete the exact evidence directory and archive above after review."
+  exit "$exit_status"
+}
+
+trap record_error ERR
+trap finalize EXIT
+trap 'FAILURE_REASON="interrupted by SIGINT"; exit 130' INT
+trap 'FAILURE_REASON="interrupted by SIGTERM"; exit 143' TERM
 
 cat >"$RUN_DIR/run.env" <<EOF
 SCRIPT_VERSION=$SCRIPT_VERSION
@@ -232,7 +326,19 @@ spec:
       decode_pid=\$!
 
       terminate() { kill "\$prefill_pid" "\$decode_pid" "\${frontend_pid:-}" 2>/dev/null || true; }
-      trap terminate EXIT TERM INT
+      container_finalize() {
+        rc=\$?
+        trap - EXIT TERM INT
+        terminate
+        for log_file in /evidence/prefill.log /evidence/decode.log /evidence/frontend.log; do
+          echo "===== \${log_file} (last 2000 lines) ====="
+          tail -n 2000 "\$log_file" 2>/dev/null || true
+        done
+        exit "\$rc"
+      }
+      trap container_finalize EXIT
+      trap 'exit 143' TERM
+      trap 'exit 130' INT
 
       for endpoint in 8101 8102; do
         for _ in \$(seq 1 1200); do
@@ -307,7 +413,9 @@ if [[ "$RENDER_ONLY" == "1" ]]; then
 fi
 
 kubectl create namespace "$NAMESPACE" >/dev/null
+NAMESPACE_CREATED=1
 kubectl apply -f "$RUN_DIR/pod.yaml" >/dev/null
+POD_APPLIED=1
 
 deadline=$((SECONDS + STARTUP_TIMEOUT_SECONDS))
 while (( SECONDS < deadline )); do
@@ -316,8 +424,6 @@ while (( SECONDS < deadline )); do
     break
   fi
   if [[ "$phase" == "Failed" || "$phase" == "Succeeded" ]]; then
-    kubectl -n "$NAMESPACE" logs "$POD_NAME" >"$RUN_DIR/pod.log" 2>&1 || true
-    kubectl -n "$NAMESPACE" describe pod "$POD_NAME" >"$RUN_DIR/pod.describe.txt" 2>&1 || true
     die "pod terminated during startup with phase $phase"
   fi
   sleep 5
@@ -413,8 +519,9 @@ nixl_failures_after=$after_failures
 cuda_ipc_seen=$cuda_ipc_seen
 EOF
 
-tar -C "$ARTIFACT_ROOT" -czf "${RUN_DIR}.tar.gz" "$(basename "$RUN_DIR")"
 cat "$RUN_DIR/summary.txt"
-echo "Evidence archive: ${RUN_DIR}.tar.gz"
 
-[[ "$verdict" == "PASS" ]] || exit 2
+if [[ "$verdict" != "PASS" ]]; then
+  FAILURE_REASON="$reason"
+  exit 2
+fi
