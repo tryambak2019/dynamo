@@ -8,9 +8,9 @@
 
 set -Eeuo pipefail
 
-readonly SCRIPT_VERSION="4"
-readonly DEFAULT_DYNAMO_SHA="1a3d7eccb7ac71131dae746d12fd88ba59db1ad3"
-readonly DEFAULT_VLLM_SHA="38f5888f8ad77616cd3f56bec050c28324346864"
+readonly SCRIPT_VERSION="5"
+readonly DEFAULT_DYNAMO_SHA="d044679a47761a8b2d73205572d2c3ff90dadb43"
+readonly DEFAULT_VLLM_SHA="2f567089158662d27f4b46b4dd4c5b3ca889a22f"
 
 : "${DYNAMO_VLLM_IMAGE:?Set DYNAMO_VLLM_IMAGE to an immutable image@sha256 digest}"
 : "${EXPECTED_IMAGE_ID:?Set EXPECTED_IMAGE_ID to the runnable sha256 digest}"

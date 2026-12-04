@@ -1,16 +1,19 @@
 # Dynamo issue 18792 validation appliance
 
-This package validates the proposed native vLLM direct-engine contract before
-the two upstream pull requests are opened. It combines these exact candidates:
+This package validates the native vLLM direct-engine contract proposed by the
+two draft pull requests. It combines these exact candidates:
 
-- Dynamo: `1a3d7eccb7ac71131dae746d12fd88ba59db1ad3`
-- vLLM: `38f5888f8ad77616cd3f56bec050c28324346864`
+- Dynamo: `d044679a47761a8b2d73205572d2c3ff90dadb43`
+- vLLM: `2f567089158662d27f4b46b4dd4c5b3ca889a22f`
 
-The GitHub workflow builds vLLM's modified Rust frontend, overlays the two
-modified Python files, builds Dynamo against the candidate's unpublished
-`vllm-proto` 0.8.0 crate, and publishes one SBOM/provenance-enabled Linux AMD64
-image. The two product branches remain independent; this is an integration
-appliance, not a proposed production image.
+The workflow starts from the published Dynamo vLLM nightly at immutable AMD64
+digest `sha256:62a378b624f704b3dc97c927644eb9e5148312261387710c82687eaadb59808e`
+(Dynamo `b5e3bc6882492f0c6fd18e66d19060b6d6f369b4`). It persists three layers:
+the exact vLLM package and Rust frontend, the exact Dynamo runtime wheel built
+against the unpublished `vllm-proto` 0.8.0 crate, and the final appliance.
+Registry-backed BuildKit caches and immutable intermediate tags allow a recycled
+runner to resume without rebuilding completed stages. The two product branches
+remain independent; this is an integration appliance, not a production image.
 
 ## Run
 
@@ -23,8 +26,8 @@ curl -fsSL --retry 3 \
 
 DYNAMO_VLLM_IMAGE='ghcr.io/tryambak2019/dynamo-vllm-direct-18792@sha256:<digest>' \
 EXPECTED_IMAGE_ID='sha256:<digest>' \
-EXPECTED_DYNAMO_SHA='1a3d7eccb7ac71131dae746d12fd88ba59db1ad3' \
-EXPECTED_VLLM_SHA='38f5888f8ad77616cd3f56bec050c28324346864' \
+EXPECTED_DYNAMO_SHA='d044679a47761a8b2d73205572d2c3ff90dadb43' \
+EXPECTED_VLLM_SHA='2f567089158662d27f4b46b4dd4c5b3ca889a22f' \
 bash ./run_vllm_direct_pd_k8s.sh
 ```
 
@@ -36,8 +39,8 @@ ports, and an observed `cuda_ipc` UCX protocol. L40S has no NVLink and no MIG,
 so do not use MIG, time-sliced, or MPS resources for this validation.
 
 The Kubernetes node needs NVIDIA Container Toolkit and the NVIDIA device plugin
-with at least two allocatable `nvidia.com/gpu` resources. The image uses CUDA
-13.2.1; R595 or newer is preferred, while R580 is the CUDA 13.x compatibility
+with at least two allocatable `nvidia.com/gpu` resources. The pinned published
+base uses CUDA 13.0.2; R595 or newer is preferred, while R580 is the CUDA 13.x compatibility
 minimum. The public Qwen model also requires outbound Hugging Face access unless
 it is already present in the node/container cache.
 
@@ -78,10 +81,9 @@ nvidia-smi topo -p2p p
 - UCX reports the expected `cuda_ipc` transport on the two-L40S same-node run.
 
 If requests succeed but transfer telemetry does not increase, the result is
-`INCONCLUSIVE`, not a successful P/D transfer. The harness writes a local
-evidence directory and compressed archive containing the pod manifest,
-runtime image ID, topology, logs, request/response, events, and before/after
-metrics.
+`INCONCLUSIVE`, not a successful P/D transfer. The harness writes one local
+evidence directory containing the pod manifest, runtime image ID, topology,
+logs, request/response, events, and before/after metrics.
 
 ## Evidence and cleanup
 

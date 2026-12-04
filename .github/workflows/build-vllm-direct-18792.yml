@@ -9,6 +9,7 @@ on:
       - validation/README-vllm-direct-18792.md
       - validation/run_vllm_direct_pd_k8s.sh
       - validation/vllm-direct-18792.Dockerfile
+      - validation/dynamo-vllm-direct-18792.Dockerfile
   workflow_dispatch:
 
 permissions:
@@ -21,17 +22,19 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  DYNAMO_REVISION: 1a3d7eccb7ac71131dae746d12fd88ba59db1ad3
-  DYNAMO_PARENT_REVISION: 681b456cc251b616a0b01662bedc9f7fb03f4286
-  VLLM_REVISION: 38f5888f8ad77616cd3f56bec050c28324346864
-  VLLM_PARENT_REVISION: 3c5c1dcc9ee9f09e5ca1cda07c715c8d315244f7
-  VLLM_BASE_IMAGE: vllm/vllm-openai:nightly-3d7020db2ea8e435eee38150c48bb758d9e34749
+  DYNAMO_REVISION: d044679a47761a8b2d73205572d2c3ff90dadb43
+  DYNAMO_PARENT_REVISION: 98237ba5b31e01a827bc4f141e0f74780e37b272
+  VLLM_REVISION: 2f567089158662d27f4b46b4dd4c5b3ca889a22f
+  VLLM_PARENT_REVISION: 4d9af80ae5f0e26ecca1ab5117dad5c82ab25144
+  VLLM_BUILD_VERSION: 0.35.0rc1.dev264+g2f5670891
+  DYNAMO_BASE_REVISION: b5e3bc6882492f0c6fd18e66d19060b6d6f369b4
+  DYNAMO_BASE_IMAGE: nvcr.io/nvidia/ai-dynamo/vllm-runtime-nightly@sha256:62a378b624f704b3dc97c927644eb9e5148312261387710c82687eaadb59808e
   IMAGE_NAME: ghcr.io/${{ github.repository_owner }}/dynamo-vllm-direct-18792
 
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 360
+    timeout-minutes: 240
     steps:
       - name: Check out validation assets
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
@@ -45,6 +48,7 @@ jobs:
           repository: tryambak2019/dynamo
           ref: ${{ env.DYNAMO_REVISION }}
           path: dynamo-source
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Check out exact vLLM candidate
@@ -53,41 +57,51 @@ jobs:
           repository: tryambak2019/vllm
           ref: ${{ env.VLLM_REVISION }}
           path: vllm-source
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
 
       - name: Log in to GHCR
-        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Resolve and hash immutable inputs
+      - name: Validate and hash immutable inputs
         id: inputs
         shell: bash
         run: |
           set -euo pipefail
-          dynamo_archive_sha256="$(git -C dynamo-source archive "$DYNAMO_REVISION" | sha256sum | awk '{print $1}')"
-          vllm_archive_sha256="$(git -C vllm-source archive "$VLLM_REVISION" | sha256sum | awk '{print $1}')"
-          base_digest="$(docker buildx imagetools inspect "$VLLM_BASE_IMAGE" | awk '$1 == "Digest:" {print $2; exit}')"
-          [[ "$base_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          test "$(git -C dynamo-source rev-parse HEAD)" = "$DYNAMO_REVISION"
+          test "$(git -C vllm-source rev-parse HEAD)" = "$VLLM_REVISION"
+          git -C dynamo-source merge-base --is-ancestor "$DYNAMO_BASE_REVISION" "$DYNAMO_REVISION"
+
+          docker buildx imagetools inspect "$DYNAMO_BASE_IMAGE" \
+            --format '{{json .Image}}' > /tmp/dynamo-base-image.json
+          jq -e --arg expected "DYNAMO_COMMIT_SHA=$DYNAMO_BASE_REVISION" \
+            '.config.Env | index($expected)' /tmp/dynamo-base-image.json >/dev/null
+
           curl -fsSL --retry 3 \
             "https://wheels.vllm.ai/${VLLM_PARENT_REVISION}/cu132/vllm/metadata.json" \
             -o /tmp/vllm-parent-wheel-metadata.json
           jq -e '.[] | select(.platform_tag == "manylinux_2_28_x86_64")' \
             /tmp/vllm-parent-wheel-metadata.json >/dev/null
+
+          dynamo_archive_sha256="$(git -C dynamo-source archive "$DYNAMO_REVISION" | sha256sum | awk '{print $1}')"
+          vllm_archive_sha256="$(git -C vllm-source archive "$VLLM_REVISION" | sha256sum | awk '{print $1}')"
           wheel_metadata_sha256="$(sha256sum /tmp/vllm-parent-wheel-metadata.json | awk '{print $1}')"
           echo "dynamo_archive_sha256=$dynamo_archive_sha256" >> "$GITHUB_OUTPUT"
           echo "vllm_archive_sha256=$vllm_archive_sha256" >> "$GITHUB_OUTPUT"
-          echo "vllm_base_digest=$base_digest" >> "$GITHUB_OUTPUT"
           echo "vllm_parent_wheel_metadata_sha256=$wheel_metadata_sha256" >> "$GITHUB_OUTPUT"
 
-      - name: Build and publish exact vLLM role overlay
+      # Recovery checkpoint 1: exact vLLM candidate on the published Dynamo
+      # runtime. A later failure never requires rebuilding this stage.
+      - name: Build and persist exact vLLM overlay
         id: vllm
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
         with:
           context: vllm-source
           file: validation-source/validation/vllm-direct-18792.Dockerfile
@@ -100,68 +114,61 @@ jobs:
           cache-from: type=registry,ref=${{ env.IMAGE_NAME }}:vllm-build-cache
           cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:vllm-build-cache,mode=max
           build-args: |
-            VLLM_BASE_IMAGE=${{ env.VLLM_BASE_IMAGE }}@${{ steps.inputs.outputs.vllm_base_digest }}
+            VLLM_BASE_IMAGE=${{ env.DYNAMO_BASE_IMAGE }}
             VLLM_REVISION=${{ env.VLLM_REVISION }}
             VLLM_PARENT_REVISION=${{ env.VLLM_PARENT_REVISION }}
+            VLLM_BUILD_VERSION=${{ env.VLLM_BUILD_VERSION }}
             VLLM_WHEEL_VARIANT=cu132
             VLLM_SOURCE_ARCHIVE_SHA256=${{ steps.inputs.outputs.vllm_archive_sha256 }}
-            VLLM_BASE_IMAGE_DIGEST=${{ steps.inputs.outputs.vllm_base_digest }}
+            VLLM_BASE_IMAGE_DIGEST=sha256:62a378b624f704b3dc97c927644eb9e5148312261387710c82687eaadb59808e
             VLLM_PARENT_WHEEL_METADATA_SHA256=${{ steps.inputs.outputs.vllm_parent_wheel_metadata_sha256 }}
 
       - name: Patch unpublished vllm-proto into the exact Dynamo source
         shell: bash
         run: |
           set -euo pipefail
-          # vllm-proto inherits dependency versions from rust/Cargo.toml, so
-          # preserve the complete vLLM Rust workspace rather than extracting
-          # the proto member into an invalid standalone crate.
           cp -a vllm-source/rust dynamo-source/lib/vllm-rust
-          # Cargo otherwise assigns every descendant below dynamo-source to
-          # Dynamo's outer workspace, bypassing vLLM's nested workspace and
-          # breaking the proto crate's workspace-inherited dependencies.
           sed -i '/^\[workspace\]$/a exclude = ["lib/vllm-rust"]' dynamo-source/Cargo.toml
           printf '\n[patch.crates-io]\nvllm-proto = { path = "lib/vllm-rust/proto" }\n' >> dynamo-source/Cargo.toml
           printf '\n[patch.crates-io]\nvllm-proto = { path = "../../vllm-rust/proto" }\n' >> dynamo-source/lib/bindings/python/Cargo.toml
           test "$(sed -n 's/^version = "\([^"]*\)"/\1/p' dynamo-source/lib/vllm-rust/proto/Cargo.toml | head -1)" = "0.8.0"
-          cargo metadata --locked --format-version 1 \
-            --manifest-path dynamo-source/lib/bindings/python/Cargo.toml \
-            > /tmp/dynamo-vllm-metadata.json
-          jq -e '.packages[] | select(.name == "vllm-proto" and .version == "0.8.0")' \
-            /tmp/dynamo-vllm-metadata.json >/dev/null
           printf '%s\n' \
             "DYNAMO_REVISION=${DYNAMO_REVISION}" \
             "DYNAMO_PARENT_REVISION=${DYNAMO_PARENT_REVISION}" \
+            "DYNAMO_BASE_REVISION=${DYNAMO_BASE_REVISION}" \
+            "DYNAMO_BASE_IMAGE=${DYNAMO_BASE_IMAGE}" \
             "DYNAMO_SOURCE_ARCHIVE_SHA256=${{ steps.inputs.outputs.dynamo_archive_sha256 }}" \
             "VLLM_REVISION=${VLLM_REVISION}" \
             > dynamo-source/lib/direct-validation-build.env
 
-      - name: Render the Dynamo vLLM runtime Dockerfile
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 -m pip install --disable-pip-version-check pyyaml jinja2
-          python3 dynamo-source/container/render.py \
-            --framework vllm --target runtime --platform linux/amd64 \
-            --output-short-filename
-          # vLLM-Omni is an optional runtime extension and is outside this
-          # direct text-generation P/D validation contract. The candidate
-          # vLLM base intentionally carries a newer Transformers release than
-          # the Omni package permits, so omit only its rendered install layer.
-          sed -i '/^# Layer the released vLLM-Omni package/,/^$/d' \
-            dynamo-source/container/rendered.Dockerfile
-          if grep -q 'install_vllm_omni.sh' dynamo-source/container/rendered.Dockerfile; then
-            echo 'vLLM-Omni install layer was not removed' >&2
-            exit 1
-          fi
-
-      - name: Build and publish combined validation appliance
-        id: combined
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+      # Recovery checkpoint 2: the expensive Dynamo Rust/Python wheel is a
+      # standalone immutable image. Final assembly is then only a wheel install.
+      - name: Build and persist exact Dynamo runtime wheel
+        id: dynamo-wheel
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
         with:
           context: dynamo-source
-          file: dynamo-source/container/rendered.Dockerfile
-          build-contexts: |
-            compliance=dynamo-source/container/compliance
+          file: validation-source/validation/dynamo-vllm-direct-18792.Dockerfile
+          target: dynamo-wheel-artifact
+          platforms: linux/amd64
+          push: true
+          tags: ${{ env.IMAGE_NAME }}:dynamo-wheel-${{ env.DYNAMO_REVISION }}-vllm-${{ env.VLLM_REVISION }}
+          provenance: mode=max
+          sbom: true
+          cache-from: type=registry,ref=${{ env.IMAGE_NAME }}:dynamo-wheel-build-cache
+          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:dynamo-wheel-build-cache,mode=max
+          build-args: |
+            VLLM_OVERLAY_IMAGE=${{ env.IMAGE_NAME }}@${{ steps.vllm.outputs.digest }}
+            DYNAMO_REVISION=${{ env.DYNAMO_REVISION }}
+            VLLM_REVISION=${{ env.VLLM_REVISION }}
+
+      - name: Assemble and publish validation appliance
+        id: appliance
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
+        with:
+          context: dynamo-source
+          file: validation-source/validation/dynamo-vllm-direct-18792.Dockerfile
+          target: validation-appliance
           platforms: linux/amd64
           push: true
           tags: |
@@ -169,31 +176,25 @@ jobs:
             ${{ env.IMAGE_NAME }}:${{ github.sha }}
           provenance: mode=max
           sbom: true
-          cache-from: type=registry,ref=${{ env.IMAGE_NAME }}:dynamo-build-cache
-          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:dynamo-build-cache,mode=max
+          cache-from: type=registry,ref=${{ env.IMAGE_NAME }}:appliance-build-cache
+          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:appliance-build-cache,mode=max
           build-args: |
-            RUNTIME_IMAGE=${{ env.IMAGE_NAME }}
-            RUNTIME_IMAGE_TAG=vllm-${{ env.VLLM_REVISION }}
-            ENABLE_GPU_MEMORY_SERVICE=false
-            USE_SCCACHE=false
-            CARGO_BUILD_JOBS=4
-          labels: |
-            org.opencontainers.image.title=Dynamo vLLM direct-mode issue 18792 validation appliance
-            org.opencontainers.image.description=Exact Dynamo and vLLM candidates for direct disaggregated serving validation
-            org.opencontainers.image.revision=${{ env.DYNAMO_REVISION }}
-            org.opencontainers.image.source=https://github.com/tryambak2019/dynamo
-            ai.dynamo.parent.revision=${{ env.DYNAMO_PARENT_REVISION }}
-            ai.dynamo.source.archive.sha256=${{ steps.inputs.outputs.dynamo_archive_sha256 }}
-            ai.vllm.revision=${{ env.VLLM_REVISION }}
-            ai.vllm.parent.revision=${{ env.VLLM_PARENT_REVISION }}
-            ai.vllm.source.archive.sha256=${{ steps.inputs.outputs.vllm_archive_sha256 }}
-            ai.vllm.overlay.index.digest=${{ steps.vllm.outputs.digest }}
+            VLLM_OVERLAY_IMAGE=${{ env.IMAGE_NAME }}@${{ steps.vllm.outputs.digest }}
+            DYNAMO_WHEEL_IMAGE=${{ env.IMAGE_NAME }}@${{ steps.dynamo-wheel.outputs.digest }}
+            DYNAMO_REVISION=${{ env.DYNAMO_REVISION }}
+            DYNAMO_PARENT_REVISION=${{ env.DYNAMO_PARENT_REVISION }}
+            DYNAMO_SOURCE_ARCHIVE_SHA256=${{ steps.inputs.outputs.dynamo_archive_sha256 }}
+            DYNAMO_BASE_IMAGE=${{ env.DYNAMO_BASE_IMAGE }}
+            DYNAMO_BASE_REVISION=${{ env.DYNAMO_BASE_REVISION }}
+            VLLM_REVISION=${{ env.VLLM_REVISION }}
+            VLLM_OVERLAY_DIGEST=${{ steps.vllm.outputs.digest }}
+            DYNAMO_WHEEL_DIGEST=${{ steps.dynamo-wheel.outputs.digest }}
 
       - name: Resolve runnable AMD64 digest and reviewer command
         id: digest
         shell: bash
         env:
-          INDEX_DIGEST: ${{ steps.combined.outputs.digest }}
+          INDEX_DIGEST: ${{ steps.appliance.outputs.digest }}
         run: |
           set -euo pipefail
           image_ref="${IMAGE_NAME}@${INDEX_DIGEST}"
@@ -210,8 +211,27 @@ jobs:
           if [[ -z "$amd64_digest" ]]; then amd64_digest="$INDEX_DIGEST"; fi
           [[ "$amd64_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
           echo "amd64_digest=$amd64_digest" >> "$GITHUB_OUTPUT"
+
+          jq -n \
+            --arg source_sha "$GITHUB_SHA" \
+            --arg image "${IMAGE_NAME}@${amd64_digest}" \
+            --arg image_index_digest "$INDEX_DIGEST" \
+            --arg vllm_overlay_digest "${{ steps.vllm.outputs.digest }}" \
+            --arg dynamo_wheel_digest "${{ steps.dynamo-wheel.outputs.digest }}" \
+            --arg dynamo_revision "$DYNAMO_REVISION" \
+            --arg vllm_revision "$VLLM_REVISION" \
+            --arg base_image "$DYNAMO_BASE_IMAGE" \
+            --arg base_revision "$DYNAMO_BASE_REVISION" \
+            '{source_sha:$source_sha,image:$image,image_index_digest:$image_index_digest,
+              vllm_overlay_digest:$vllm_overlay_digest,dynamo_wheel_digest:$dynamo_wheel_digest,
+              dynamo_revision:$dynamo_revision,vllm_revision:$vllm_revision,
+              base_image:$base_image,base_revision:$base_revision}' \
+            > image-provenance.json
+
           {
             echo '## Alec validation inputs'
+            echo
+            echo 'The build persisted the vLLM overlay and Dynamo wheel as separate immutable recovery checkpoints.'
             echo
             echo '```bash'
             echo "curl -fsSL --retry 3 https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${GITHUB_SHA}/validation/run_vllm_direct_pd_k8s.sh -o run_vllm_direct_pd_k8s.sh"
@@ -219,10 +239,18 @@ jobs:
             printf 'EXPECTED_IMAGE_ID=%s \\\n' "$amd64_digest"
             printf 'EXPECTED_DYNAMO_SHA=%s \\\n' "$DYNAMO_REVISION"
             printf 'EXPECTED_VLLM_SHA=%s \\\n' "$VLLM_REVISION"
-            echo "bash ./run_vllm_direct_pd_k8s.sh"
+            echo 'bash ./run_vllm_direct_pd_k8s.sh'
             echo '```'
             echo
-            echo "Build index digest: \`${INDEX_DIGEST}\`"
+            echo "Final index digest: \`${INDEX_DIGEST}\`"
             echo "Runnable Linux AMD64 digest: \`${amd64_digest}\`"
-            echo "vLLM overlay index digest: \`${{ steps.vllm.outputs.digest }}\`"
+            echo "vLLM recovery checkpoint: \`${{ steps.vllm.outputs.digest }}\`"
+            echo "Dynamo wheel recovery checkpoint: \`${{ steps.dynamo-wheel.outputs.digest }}\`"
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload immutable provenance
+        uses: actions/upload-artifact@v4
+        with:
+          name: vllm-direct-18792-image-provenance-${{ github.sha }}
+          path: image-provenance.json
+          if-no-files-found: error

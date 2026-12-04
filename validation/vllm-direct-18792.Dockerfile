@@ -2,22 +2,23 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-ARG VLLM_BASE_IMAGE=vllm/vllm-openai:nightly-3d7020db2ea8e435eee38150c48bb758d9e34749
+ARG VLLM_BASE_IMAGE=nvcr.io/nvidia/ai-dynamo/vllm-runtime-nightly@sha256:62a378b624f704b3dc97c927644eb9e5148312261387710c82687eaadb59808e
 
-# The feature changes vLLM's Rust gRPC server as well as two Python files. Build
-# the Rust frontend from the exact vLLM checkout instead of treating this as a
-# Python-only overlay.
+# Reuse the published Dynamo vLLM runtime, including its CUDA, NIXL, UCX and
+# Python dependency stack. Build only the exact candidate package and Rust
+# frontend that differ from that immutable base.
 FROM ${VLLM_BASE_IMAGE} AS vllm-rust-builder
 USER root
 ARG VLLM_REVISION
 ARG VLLM_PARENT_REVISION
 ARG VLLM_WHEEL_VARIANT=cu132
+ARG VLLM_BUILD_VERSION
 ENV DEBIAN_FRONTEND=noninteractive \
-    VLLM_RS_BUILD_VERSION=0.35.0rc1.dev187+g38f5888f8 \
     VLLM_USE_PRECOMPILED=1 \
     VLLM_PRECOMPILED_WHEEL_COMMIT=${VLLM_PARENT_REVISION} \
-    VLLM_PRECOMPILED_WHEEL_VARIANT=${VLLM_WHEEL_VARIANT} \
-    SETUPTOOLS_SCM_PRETEND_VERSION=0.35.0rc1.dev187+g38f5888f8
+    VLLM_PRECOMPILED_WHEEL_VARIANT=${VLLM_WHEEL_VARIANT}
+ENV VLLM_RS_BUILD_VERSION=${VLLM_BUILD_VERSION} \
+    SETUPTOOLS_SCM_PRETEND_VERSION=${VLLM_BUILD_VERSION}
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -45,6 +46,7 @@ FROM ${VLLM_BASE_IMAGE} AS vllm-role-overlay
 USER root
 ARG VLLM_REVISION
 ARG VLLM_PARENT_REVISION
+ARG VLLM_BUILD_VERSION
 ARG VLLM_SOURCE_ARCHIVE_SHA256
 ARG VLLM_BASE_IMAGE_DIGEST
 ARG VLLM_PARENT_WHEEL_METADATA_SHA256
@@ -67,6 +69,7 @@ RUN set -eux; \
     printf '%s\n' \
       "VLLM_REVISION=${VLLM_REVISION}" \
       "VLLM_PARENT_REVISION=${VLLM_PARENT_REVISION}" \
+      "VLLM_BUILD_VERSION=${VLLM_BUILD_VERSION}" \
       "VLLM_SOURCE_ARCHIVE_SHA256=${VLLM_SOURCE_ARCHIVE_SHA256}" \
       "VLLM_BASE_IMAGE_DIGEST=${VLLM_BASE_IMAGE_DIGEST}" \
       "VLLM_PARENT_WHEEL_METADATA_SHA256=${VLLM_PARENT_WHEEL_METADATA_SHA256}" \
