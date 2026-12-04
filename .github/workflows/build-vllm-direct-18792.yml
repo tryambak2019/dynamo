@@ -112,10 +112,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cp -a vllm-source/rust/proto dynamo-source/lib/vllm-proto
-          printf '\n[patch.crates-io]\nvllm-proto = { path = "lib/vllm-proto" }\n' >> dynamo-source/Cargo.toml
-          printf '\n[patch.crates-io]\nvllm-proto = { path = "../../vllm-proto" }\n' >> dynamo-source/lib/bindings/python/Cargo.toml
-          test "$(sed -n 's/^version = "\([^"]*\)"/\1/p' dynamo-source/lib/vllm-proto/Cargo.toml | head -1)" = "0.8.0"
+          # vllm-proto inherits dependency versions from rust/Cargo.toml, so
+          # preserve the complete vLLM Rust workspace rather than extracting
+          # the proto member into an invalid standalone crate.
+          cp -a vllm-source/rust dynamo-source/lib/vllm-rust
+          printf '\n[patch.crates-io]\nvllm-proto = { path = "lib/vllm-rust/proto" }\n' >> dynamo-source/Cargo.toml
+          printf '\n[patch.crates-io]\nvllm-proto = { path = "../../vllm-rust/proto" }\n' >> dynamo-source/lib/bindings/python/Cargo.toml
+          test "$(sed -n 's/^version = "\([^"]*\)"/\1/p' dynamo-source/lib/vllm-rust/proto/Cargo.toml | head -1)" = "0.8.0"
           printf '%s\n' \
             "DYNAMO_REVISION=${DYNAMO_REVISION}" \
             "DYNAMO_PARENT_REVISION=${DYNAMO_PARENT_REVISION}" \
