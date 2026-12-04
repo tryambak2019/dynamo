@@ -143,6 +143,16 @@ jobs:
           python3 dynamo-source/container/render.py \
             --framework vllm --target runtime --platform linux/amd64 \
             --output-short-filename
+          # vLLM-Omni is an optional runtime extension and is outside this
+          # direct text-generation P/D validation contract. The candidate
+          # vLLM base intentionally carries a newer Transformers release than
+          # the Omni package permits, so omit only its rendered install layer.
+          sed -i '/^# Layer the released vLLM-Omni package/,/^$/d' \
+            dynamo-source/container/rendered.Dockerfile
+          if grep -q 'install_vllm_omni.sh' dynamo-source/container/rendered.Dockerfile; then
+            echo 'vLLM-Omni install layer was not removed' >&2
+            exit 1
+          fi
 
       - name: Build and publish combined validation appliance
         id: combined
