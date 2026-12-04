@@ -1,6 +1,14 @@
 name: Build issue 18792 direct-vLLM validation image
 
 on:
+  push:
+    branches:
+      - tryambak/validation-18792-vllm-direct
+    paths:
+      - .github/workflows/build-vllm-direct-18792.yml
+      - validation/README-vllm-direct-18792.md
+      - validation/run_vllm_direct_pd_k8s.sh
+      - validation/vllm-direct-18792.Dockerfile
   workflow_dispatch:
 
 permissions:
