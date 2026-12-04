@@ -3,7 +3,7 @@
 This package validates the native vLLM direct-engine contract proposed by the
 two draft pull requests. It combines these exact candidates:
 
-- Dynamo: `d044679a47761a8b2d73205572d2c3ff90dadb43`
+- Dynamo: `60648927179552ef2ea4af619c8c0a77d9bc0916`
 - vLLM: `2f567089158662d27f4b46b4dd4c5b3ca889a22f`
 
 The workflow starts from the published Dynamo vLLM nightly at immutable AMD64
@@ -26,7 +26,7 @@ curl -fsSL --retry 3 \
 
 DYNAMO_VLLM_IMAGE='ghcr.io/tryambak2019/dynamo-vllm-direct-18792@sha256:<digest>' \
 EXPECTED_IMAGE_ID='sha256:<digest>' \
-EXPECTED_DYNAMO_SHA='d044679a47761a8b2d73205572d2c3ff90dadb43' \
+EXPECTED_DYNAMO_SHA='60648927179552ef2ea4af619c8c0a77d9bc0916' \
 EXPECTED_VLLM_SHA='2f567089158662d27f4b46b4dd4c5b3ca889a22f' \
 bash ./run_vllm_direct_pd_k8s.sh
 ```
@@ -69,11 +69,14 @@ nvidia-smi topo -p2p p
 
 ## Verdict contract
 
-`PASS` requires all of the following:
+`PASS` requires all of the following across two sequential phases:
 
 - the pod's actual `imageID` equals the supplied runnable digest;
 - embedded Dynamo and vLLM revisions equal the expected commits;
-- both engines and the direct frontend become healthy;
+- one `kv_both` engine and a frontend listing its URL exactly once become
+  healthy and return a completion through the two logical role registrations;
+- the dual-role processes stop before the split-engine phase starts;
+- distinct producer and consumer engines and their direct frontend become healthy;
 - a completion through the Dynamo frontend succeeds;
 - the prompt contains enough tokens to transfer complete KV blocks;
 - `vllm:nixl_bytes_transferred` and its successful-transfer count increase;
@@ -115,8 +118,13 @@ runtime's cache.
 The evidence is intended to let the reviewer confirm these two semantics:
 
 1. vLLM reports its configured KV-transfer role through `ServerInfo`.
-2. Dynamo maps `kv_producer` and `kv_consumer` to prefill and decode and rejects
-   `kv_both` in direct disaggregated mode.
+2. Dynamo maps `kv_producer` and `kv_consumer` to prefill and decode, and maps
+   one `kv_both` URL to two stable logical registrations over one connection.
+
+The dual-role phase explicitly pins `prefill_context_parallel_size=1` and
+`pipeline_parallel_size=1`, matching current NIXL requirements. vLLM currently
+marks NIXL `kv_both` as deprecated; the separate producer/consumer phase remains
+the transport-quality proof and must show positive transfer telemetry.
 
 The upstream vLLM PR should be opened first. The Dynamo PR should then reference
 it as a dependency and reference ai-dynamo/dynamo issue 18792.

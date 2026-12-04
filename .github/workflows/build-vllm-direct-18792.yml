@@ -22,8 +22,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  DYNAMO_REVISION: d044679a47761a8b2d73205572d2c3ff90dadb43
-  DYNAMO_PARENT_REVISION: 98237ba5b31e01a827bc4f141e0f74780e37b272
+  DYNAMO_REVISION: 60648927179552ef2ea4af619c8c0a77d9bc0916
+  DYNAMO_PARENT_REVISION: d044679a47761a8b2d73205572d2c3ff90dadb43
   VLLM_REVISION: 2f567089158662d27f4b46b4dd4c5b3ca889a22f
   VLLM_PARENT_REVISION: 4d9af80ae5f0e26ecca1ab5117dad5c82ab25144
   VLLM_BUILD_VERSION: 0.35.0rc1.dev264+g2f5670891
@@ -37,13 +37,13 @@ jobs:
     timeout-minutes: 240
     steps:
       - name: Check out validation assets
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
         with:
           path: validation-source
           persist-credentials: false
 
       - name: Check out exact Dynamo candidate
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
         with:
           repository: tryambak2019/dynamo
           ref: ${{ env.DYNAMO_REVISION }}
@@ -52,7 +52,7 @@ jobs:
           persist-credentials: false
 
       - name: Check out exact vLLM candidate
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
         with:
           repository: tryambak2019/vllm
           ref: ${{ env.VLLM_REVISION }}
@@ -61,10 +61,10 @@ jobs:
           persist-credentials: false
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f  # v3.12.0
 
       - name: Log in to GHCR
-        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9  # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -101,7 +101,7 @@ jobs:
       # runtime. A later failure never requires rebuilding this stage.
       - name: Build and persist exact vLLM overlay
         id: vllm
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8  # v6.19.2
         with:
           context: vllm-source
           file: validation-source/validation/vllm-direct-18792.Dockerfile
@@ -145,7 +145,7 @@ jobs:
       # standalone immutable image. Final assembly is then only a wheel install.
       - name: Build and persist exact Dynamo runtime wheel
         id: dynamo-wheel
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8  # v6.19.2
         with:
           context: dynamo-source
           file: validation-source/validation/dynamo-vllm-direct-18792.Dockerfile
@@ -164,7 +164,7 @@ jobs:
 
       - name: Assemble and publish validation appliance
         id: appliance
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8  # v6.19.2
         with:
           context: dynamo-source
           file: validation-source/validation/dynamo-vllm-direct-18792.Dockerfile
@@ -249,7 +249,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload immutable provenance
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
           name: vllm-direct-18792-image-provenance-${{ github.sha }}
           path: image-provenance.json

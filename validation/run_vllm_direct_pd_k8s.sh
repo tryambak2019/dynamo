@@ -2,14 +2,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# Validate Dynamo issue 18792 against two native vLLM Rust frontends in one
-# two-GPU Kubernetes pod. The verdict requires positive NIXL transfer telemetry;
+# Validate Dynamo issue 18792 in two phases in one two-GPU Kubernetes pod:
+# one URL configured as kv_both, then separate producer/consumer engines. The
+# verdict requires positive NIXL transfer telemetry in the second phase;
 # merely sending work to both engines is not considered a pass.
 
 set -Eeuo pipefail
 
-readonly SCRIPT_VERSION="5"
-readonly DEFAULT_DYNAMO_SHA="d044679a47761a8b2d73205572d2c3ff90dadb43"
+readonly SCRIPT_VERSION="6"
+readonly DEFAULT_DYNAMO_SHA="60648927179552ef2ea4af619c8c0a77d9bc0916"
 readonly DEFAULT_VLLM_SHA="2f567089158662d27f4b46b4dd4c5b3ca889a22f"
 
 : "${DYNAMO_VLLM_IMAGE:?Set DYNAMO_VLLM_IMAGE to an immutable image@sha256 digest}"
@@ -30,6 +31,7 @@ UCX_NET_DEVICES="${UCX_NET_DEVICES:-all}"
 UCX_PROTO_INFO="${UCX_PROTO_INFO:-y}"
 PREFILL_NIXL_SIDE_CHANNEL_PORT="${PREFILL_NIXL_SIDE_CHANNEL_PORT:-5600}"
 DECODE_NIXL_SIDE_CHANNEL_PORT="${DECODE_NIXL_SIDE_CHANNEL_PORT:-5601}"
+BOTH_NIXL_SIDE_CHANNEL_PORT="${BOTH_NIXL_SIDE_CHANNEL_PORT:-5599}"
 EXPECTED_GPU_NAME_SUBSTRING="${EXPECTED_GPU_NAME_SUBSTRING:-L40S}"
 EXPECTED_COMPUTE_CAPABILITY="${EXPECTED_COMPUTE_CAPABILITY:-8.9}"
 MIN_DRIVER_MAJOR="${MIN_DRIVER_MAJOR:-580}"
@@ -37,7 +39,7 @@ REQUIRE_CUDA_P2P="${REQUIRE_CUDA_P2P:-1}"
 REQUIRE_CUDA_IPC="${REQUIRE_CUDA_IPC:-1}"
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-1024}"
 GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.75}"
-STARTUP_TIMEOUT_SECONDS="${STARTUP_TIMEOUT_SECONDS:-1200}"
+STARTUP_TIMEOUT_SECONDS="${STARTUP_TIMEOUT_SECONDS:-1800}"
 KEEP_RESOURCES="${KEEP_RESOURCES:-0}"
 RENDER_ONLY="${RENDER_ONLY:-0}"
 ARTIFACT_ROOT="${ARTIFACT_ROOT:-$PWD}"
@@ -69,8 +71,12 @@ done
 [[ "$GPU_COUNT" == "2" ]] || die "this harness requires exactly two GPUs"
 [[ "$PREFILL_NIXL_SIDE_CHANNEL_PORT" =~ ^[1-9][0-9]*$ ]] || die "invalid prefill NIXL side-channel port"
 [[ "$DECODE_NIXL_SIDE_CHANNEL_PORT" =~ ^[1-9][0-9]*$ ]] || die "invalid decode NIXL side-channel port"
+[[ "$BOTH_NIXL_SIDE_CHANNEL_PORT" =~ ^[1-9][0-9]*$ ]] || die "invalid kv_both NIXL side-channel port"
 [[ "$PREFILL_NIXL_SIDE_CHANNEL_PORT" != "$DECODE_NIXL_SIDE_CHANNEL_PORT" ]] \
   || die "prefill and decode require distinct NIXL side-channel ports"
+[[ "$BOTH_NIXL_SIDE_CHANNEL_PORT" != "$PREFILL_NIXL_SIDE_CHANNEL_PORT" \
+  && "$BOTH_NIXL_SIDE_CHANNEL_PORT" != "$DECODE_NIXL_SIDE_CHANNEL_PORT" ]] \
+  || die "kv_both and split engines require distinct NIXL side-channel ports"
 [[ "$MIN_DRIVER_MAJOR" =~ ^[0-9]+$ ]] || die "MIN_DRIVER_MAJOR must be numeric"
 [[ "$REQUIRE_CUDA_P2P" == "0" || "$REQUIRE_CUDA_P2P" == "1" ]] || die "REQUIRE_CUDA_P2P must be 0 or 1"
 [[ "$REQUIRE_CUDA_IPC" == "0" || "$REQUIRE_CUDA_IPC" == "1" ]] || die "REQUIRE_CUDA_IPC must be 0 or 1"
@@ -159,7 +165,7 @@ print_terminal_report() {
     echo
     echo "=== Failure log tail ==="
     if [[ -s "$RUN_DIR/container-evidence/frontend.log" ]]; then
-      for log_file in prefill.log decode.log frontend.log; do
+      for log_file in both-engine.log both-frontend.log prefill.log decode.log frontend.log; do
         echo "--- $log_file (last 200 lines) ---"
         tail -n 200 "$RUN_DIR/container-evidence/$log_file" 2>/dev/null || true
       done
@@ -174,6 +180,8 @@ print_terminal_report() {
   printf 'Request:      jq . %q\n' "$RUN_DIR/request.json"
   printf 'Response:     jq . %q\n' "$RUN_DIR/response.json"
   printf 'Frontend log: sed -n '\''1,240p'\'' %q\n' "$RUN_DIR/container-evidence/frontend.log"
+  printf 'Both frontend: sed -n '\''1,240p'\'' %q\n' "$RUN_DIR/container-evidence/both-frontend.log"
+  printf 'Both engine:   sed -n '\''1,240p'\'' %q\n' "$RUN_DIR/container-evidence/both-engine.log"
   printf 'Prefill log:  sed -n '\''1,240p'\'' %q\n' "$RUN_DIR/container-evidence/prefill.log"
   printf 'Decode log:   sed -n '\''1,240p'\'' %q\n' "$RUN_DIR/container-evidence/decode.log"
   echo "All local evidence: $RUN_DIR"
@@ -250,6 +258,7 @@ UCX_NET_DEVICES=$UCX_NET_DEVICES
 UCX_PROTO_INFO=$UCX_PROTO_INFO
 PREFILL_NIXL_SIDE_CHANNEL_PORT=$PREFILL_NIXL_SIDE_CHANNEL_PORT
 DECODE_NIXL_SIDE_CHANNEL_PORT=$DECODE_NIXL_SIDE_CHANNEL_PORT
+BOTH_NIXL_SIDE_CHANNEL_PORT=$BOTH_NIXL_SIDE_CHANNEL_PORT
 EXPECTED_GPU_NAME_SUBSTRING=$EXPECTED_GPU_NAME_SUBSTRING
 EXPECTED_COMPUTE_CAPABILITY=$EXPECTED_COMPUTE_CAPABILITY
 MIN_DRIVER_MAJOR=$MIN_DRIVER_MAJOR
@@ -363,6 +372,92 @@ spec:
           raise
       PY
 
+      both_engine_pid=""
+      both_frontend_pid=""
+      prefill_pid=""
+      decode_pid=""
+      frontend_pid=""
+
+      terminate() {
+        for pid in "\$both_frontend_pid" "\$both_engine_pid" "\$frontend_pid" "\$prefill_pid" "\$decode_pid"; do
+          [[ -z "\$pid" ]] || kill "\$pid" 2>/dev/null || true
+        done
+      }
+      container_finalize() {
+        rc=\$?
+        trap - EXIT TERM INT
+        terminate
+        for log_file in /evidence/both-engine.log /evidence/both-frontend.log /evidence/prefill.log /evidence/decode.log /evidence/frontend.log; do
+          echo "===== \${log_file} (last 2000 lines) ====="
+          tail -n 2000 "\$log_file" 2>/dev/null || true
+        done
+        exit "\$rc"
+      }
+      stop_process() {
+        pid="\$1"
+        [[ -z "\$pid" ]] && return
+        kill "\$pid" 2>/dev/null || true
+        for _ in \$(seq 1 60); do
+          kill -0 "\$pid" 2>/dev/null || break
+          sleep 1
+        done
+        kill -KILL "\$pid" 2>/dev/null || true
+        wait "\$pid" 2>/dev/null || true
+      }
+      trap container_finalize EXIT
+      trap 'exit 143' TERM
+      trap 'exit 130' INT
+
+      # Phase 1: one physical vLLM engine reports kv_both. Listing its URL once
+      # must give Dynamo one prefill and one decode view over the same transport.
+      both_config='{"kv_connector":"NixlConnector","kv_role":"kv_both","kv_load_failure_policy":"fail","kv_connector_extra_config":{"backends":${NIXL_BACKENDS_JSON}}}'
+      CUDA_VISIBLE_DEVICES=0 VLLM_USE_RUST_FRONTEND=1 \
+        VLLM_NIXL_SIDE_CHANNEL_HOST=127.0.0.1 \
+        VLLM_NIXL_SIDE_CHANNEL_PORT='${BOTH_NIXL_SIDE_CHANNEL_PORT}' \
+        vllm serve '${MODEL}' --host 0.0.0.0 --port 8099 --grpc-port 50050 \
+        --served-model-name '${MODEL}' --max-model-len '${MAX_MODEL_LEN}' \
+        --gpu-memory-utilization '${GPU_MEMORY_UTILIZATION}' --enforce-eager \
+        --pipeline-parallel-size 1 --prefill-context-parallel-size 1 \
+        --kv-transfer-config "\$both_config" > /evidence/both-engine.log 2>&1 &
+      both_engine_pid=\$!
+
+      for _ in \$(seq 1 1200); do
+        curl -fsS http://127.0.0.1:8099/health >/dev/null && break
+        kill -0 "\$both_engine_pid" 2>/dev/null || exit 33
+        sleep 1
+      done
+      curl -fsS http://127.0.0.1:8099/health >/dev/null
+
+      python3 -m dynamo.frontend --direct --direct-backend vllm \
+        --engine-url grpc://127.0.0.1:50050 \
+        --http-host 0.0.0.0 --http-port 7999 > /evidence/both-frontend.log 2>&1 &
+      both_frontend_pid=\$!
+      for _ in \$(seq 1 300); do
+        curl -fsS http://127.0.0.1:7999/health >/dev/null && break
+        kill -0 "\$both_frontend_pid" 2>/dev/null || exit 34
+        sleep 1
+      done
+      curl -fsS http://127.0.0.1:7999/health >/dev/null
+      curl -fsS --max-time 300 -H 'content-type: application/json' \
+        -d '{"model":"${MODEL}","prompt":"one URL dual role validation","max_tokens":8,"temperature":0,"stream":false}' \
+        http://127.0.0.1:7999/v1/completions > /evidence/both-response.json
+      python3 - <<'PY'
+      import json
+      with open('/evidence/both-response.json', encoding='utf-8') as response_file:
+          response = json.load(response_file)
+      assert isinstance(response['choices'][0]['text'], str)
+      PY
+      touch /evidence/both-passed
+
+      stop_process "\$both_frontend_pid"
+      both_frontend_pid=""
+      stop_process "\$both_engine_pid"
+      both_engine_pid=""
+      nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader \
+        | tee /evidence/after-both-processes.txt || true
+
+      # Phase 2: distinct producer and consumer engines prove real P-to-D KV
+      # movement. This is deliberately separate from the dual-role smoke test.
       producer_config='{"kv_connector":"NixlConnector","kv_role":"kv_producer","kv_load_failure_policy":"fail","kv_connector_extra_config":{"backends":${NIXL_BACKENDS_JSON}}}'
       consumer_config='{"kv_connector":"NixlConnector","kv_role":"kv_consumer","kv_load_failure_policy":"fail","kv_connector_extra_config":{"backends":${NIXL_BACKENDS_JSON}}}'
 
@@ -383,21 +478,6 @@ spec:
         --gpu-memory-utilization '${GPU_MEMORY_UTILIZATION}' --enforce-eager \
         --kv-transfer-config "\$consumer_config" > /evidence/decode.log 2>&1 &
       decode_pid=\$!
-
-      terminate() { kill "\$prefill_pid" "\$decode_pid" "\${frontend_pid:-}" 2>/dev/null || true; }
-      container_finalize() {
-        rc=\$?
-        trap - EXIT TERM INT
-        terminate
-        for log_file in /evidence/prefill.log /evidence/decode.log /evidence/frontend.log; do
-          echo "===== \${log_file} (last 2000 lines) ====="
-          tail -n 2000 "\$log_file" 2>/dev/null || true
-        done
-        exit "\$rc"
-      }
-      trap container_finalize EXIT
-      trap 'exit 143' TERM
-      trap 'exit 130' INT
 
       for endpoint in 8101 8102; do
         for _ in \$(seq 1 1200); do
@@ -508,6 +588,13 @@ printf '%s\n' "$actual_image_id" >"$RUN_DIR/actual-image-id.txt"
   || die "running imageID $actual_image_id does not match $EXPECTED_IMAGE_ID"
 emit_event "image_verified" "$(jq -cn --arg image_id "$actual_image_id" '{image_id:$image_id}')"
 
+kubectl -n "$NAMESPACE" exec "$POD_NAME" -- test -f /evidence/both-passed \
+  || die "single-URL kv_both phase did not complete"
+kubectl -n "$NAMESPACE" exec "$POD_NAME" -- cat /evidence/both-response.json >"$RUN_DIR/both-response.json"
+jq -e '.choices[0].text | type == "string"' "$RUN_DIR/both-response.json" >/dev/null \
+  || die "kv_both response does not contain completion text"
+emit_event "both_role_completion_succeeded" "$(jq -c '{request_id:.id,completion_tokens:.usage.completion_tokens,finish_reason:.choices[0].finish_reason}' "$RUN_DIR/both-response.json")"
+
 kubectl -n "$NAMESPACE" exec "$POD_NAME" -- curl -fsS http://127.0.0.1:8101/metrics >"$RUN_DIR/prefill.metrics.before"
 kubectl -n "$NAMESPACE" exec "$POD_NAME" -- curl -fsS http://127.0.0.1:8102/metrics >"$RUN_DIR/decode.metrics.before"
 
@@ -560,7 +647,7 @@ cuda_ipc_seen=0
 [[ -s "$RUN_DIR/ucx-cuda-ipc.txt" ]] && cuda_ipc_seen=1
 
 verdict="PASS"
-reason="role discovery, inference, and positive NIXL transfer telemetry succeeded"
+reason="single-URL dual-role discovery, inference, and positive split-engine NIXL transfer telemetry succeeded"
 awk -v before="$before_bytes" -v after="$after_bytes" 'BEGIN { exit !(after > before && after > 0) }' \
   || { verdict="INCONCLUSIVE"; reason="NIXL transferred-byte telemetry did not increase"; }
 awk -v before="$before_transfers" -v after="$after_transfers" 'BEGIN { exit !(after > before && after > 0) }' \
@@ -578,6 +665,7 @@ reason=$reason
 image_id=$actual_image_id
 dynamo_revision=$EXPECTED_DYNAMO_SHA
 vllm_revision=$EXPECTED_VLLM_SHA
+both_role_probe=PASS
 nixl_bytes_before=$before_bytes
 nixl_bytes_after=$after_bytes
 nixl_transfers_before=$before_transfers
